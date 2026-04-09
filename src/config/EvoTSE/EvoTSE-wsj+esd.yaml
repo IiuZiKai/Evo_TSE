@@ -1,0 +1,113 @@
+optimizer: !name:torch.optim.Adam
+    lr: 0.0001
+    weight_decay: 0
+
+checkpoint: 1
+load_tar_model_from: chkpt/USEF-TFGridNet/wsj+esd/temp_best.pth.tar
+name: EvoTSE/wsj+esd
+sch_type: LambdaLR
+sch_conf:
+    warm_up_step: 10000
+    total_steps: 100000
+    target_lr: 0.0001
+
+
+max_norm: 5
+
+print_freq: 100
+accumulation_steps: 8
+epochs: 200
+batch_size: 1
+num_workers: 4
+valid_batch_size: 1
+tr_expand: 50
+cv_expand: 5
+
+
+save_intermediate_results: True  
+max_samples_per_epoch: 10 
+
+num_spks: 1
+duration: 1.8
+sample_rate: 8000
+
+train_path: data/scps/esd_simu_1208_wo_noise_tr_8k_wsj0_min_tr_merged
+valid_path: data/scps/esd_simu_1208_wo_noise_tt_8k_wsj0_min_tt_merged
+test_path: data/scps/esd_simu_1208_wo_noise_tt_8k_wsj0_min_tt_merged
+
+dataset_type: group
+mix_scp: mix.scp
+ref_scp: ref.scp
+aux_scp: aux.scp
+spk_group_json: spk_group.json 
+N: 10
+
+# Encoder parameters
+out_channels: 256
+
+STFT: !new:utils.feature.STFT
+    n_fft: 128
+    hop_length: 64
+    win_length: 128
+
+iSTFT: !new:utils.feature.iSTFT
+    n_fft: 128
+    hop_length: 64
+    win_length: 128
+
+real_att: !new:models.local.TFgridnet.TF_gridnet_attentionblock
+    emb_dim: 128
+    n_freqs: 65 
+    n_head: 4
+    approx_qk_dim: 512
+
+MaskNet: !new:models.model_USEF_TF_Chain.SequentialTar_Model
+    stft: !ref <STFT>
+    istft: !ref <iSTFT>
+    real_att: !ref <real_att>
+    n_freqs: 65
+    hidden_channels: 256
+    n_head: 4
+    emb_dim: 128
+    emb_ks: 1
+    emb_hs: 1
+    num_layers: 6
+
+    # Dynamic Tar_Model class selection
+    tar_model_cls: models.model_USEF_TFGridNet.Tar_Model
+    tar_model_cfg:
+        kv_chunk_win: 10
+        shuffle_aux: False
+        shuffle_during_eval: False
+
+    update_aux: True
+    pre_init_aux: True
+    # Speaker verification settings
+    speaker_net_sr: 16000  # SV model sample rate
+
+    max_buffer_num: 16
+    
+    classifier_cls: models.local.classifier_api.ThresholdClassifier
+    classifier_cfg: 
+        decision_threshold: 0.75
+
+    aux_builder_cls: models.local.aux_builder.SampleSegmentAuxBuilder
+    aux_builder_cfg:
+        clip_ratio: 1.0
+        segment_len: 500
+
+    aux_selector_cls: models.local.aux_selector.TopKSelector
+    aux_selector_cfg:
+        top_k: 3
+
+
+    speaker_model_dir: wespeaker_local/wespeaker_models/Wespeaker/wespeaker-ecapa-tdnn512-LM 
+    # Silence removal settings
+    silence_removal_enabled: True  
+    silence_removal_frame_size: 0.025  
+    silence_removal_frame_shift: 0.01  
+    silence_removal_energy_th_ratio: 0.1  
+    silence_removal_min_non_silence_dur: 0.05  
+
+modules:
+    masknet: !ref <MaskNet>

@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>EvoTSE - Evolving Enrollment for Target Speaker Extraction</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+            line-height: 1.6;
+            color: #333;
+            background: #b8c9e4;
+            min-height: 100vh;
+            padding: 20px;
+        }
+
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 20px;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+            overflow: hidden;
+        }
+
+        header {
+            background: #3a5a8a;
+            color: white;
+            padding: 40px;
+            text-align: center;
+        }
+
+        header h1 {
+            font-size: 2.5em;
+            margin-bottom: 10px;
+            color: #b8d4f0;
+        }
+
+        header p {
+            font-size: 1.2em;
+            opacity: 0.9;
+        }
+
+        .content {
+            padding: 40px;
+        }
+
+        section {
+            margin-bottom: 50px;
+        }
+
+        h2 {
+            color: #1a1a2e;
+            font-size: 1.8em;
+            margin-bottom: 20px;
+            padding-bottom: 10px;
+            border-bottom: 3px solid #5a7fb5;
+        }
+
+        h3 {
+            color: #16213e;
+            font-size: 1.3em;
+            margin: 25px 0 15px 0;
+        }
+
+        .abstract-box {
+            background: #e8eef5;
+            padding: 25px;
+            border-radius: 10px;
+            border-left: 5px solid #5a7fb5;
+            font-size: 1.05em;
+            line-height: 1.8;
+        }
+
+        .testset-intro {
+            background: #f8f9fa;
+            padding: 0;
+            border-radius: 10px;
+            margin-bottom: 20px;
+        }
+
+        .testset-intro .section-title {
+            margin-top: 0;
+        }
+
+        .ood-scenarios {
+            background: #fff3cd;
+            padding: 15px 20px;
+            border-radius: 10px;
+            border-left: 5px solid #ffc107;
+            margin: 15px 0;
+        }
+
+        .ood-scenarios h4 {
+            color: #856404;
+            margin-bottom: 10px;
+        }
+
+        .ood-scenarios ul {
+            margin-left: 20px;
+            color: #856404;
+        }
+
+        .audio-section {
+            margin-top: 30px;
+        }
+
+        .sample-row {
+            display: grid;
+            grid-template-columns: repeat(7, 1fr);
+            gap: 10px;
+            margin-bottom: 30px;
+            background: #f8f9fa;
+            padding: 20px;
+            border-radius: 10px;
+            align-items: start;
+        }
+
+        .sample-item {
+            text-align: center;
+        }
+
+        .sample-item label {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 600;
+            font-size: 0.75em;
+            margin-bottom: 8px;
+            color: #1a1a2e;
+            height: 2.4em;
+        }
+
+        .sample-item.gt label {
+            color: #5a9bd4;
+        }
+
+        .sample-item.mix label {
+            color: #5a9bd4;
+        }
+
+        .sample-item.init-enroll label {
+            color: #5a9bd4;
+        }
+
+        .sample-item.usef-wsj label {
+            color: #f39c12;
+        }
+
+        .sample-item.usef-wsjesd label {
+            color: #f39c12;
+        }
+
+        .sample-item.evotse-wsj label {
+            color: #d35400;
+        }
+
+        .sample-item.evotse-wsjesd label {
+            color: #d35400;
+        }
+
+        audio {
+            width: 100%;
+            height: 40px;
+            border-radius: 5px;
+            vertical-align: top;
+        }
+
+        audio::-webkit-media-controls-panel {
+            background: #5a7fb5;
+        }
+
+        .section-title {
+            background: #5a7fb5;
+            color: white;
+            padding: 15px 20px;
+            border-radius: 10px 10px 0 0;
+            font-size: 1.3em;
+            margin-top: 30px;
+        }
+
+        .dataset-box {
+            background: #f8f9fa;
+            padding: 20px;
+            border-radius: 0 0 10px 10px;
+            margin-bottom: 30px;
+        }
+
+        .note {
+            background: #e7f3ff;
+            border-left: 4px solid #2196F3;
+            padding: 15px;
+            margin: 15px 0;
+            border-radius: 5px;
+            font-size: 0.95em;
+        }
+
+        footer {
+            background: #1a1a2e;
+            color: white;
+            text-align: center;
+            padding: 20px;
+            margin-top: 40px;
+        }
+
+        footer a {
+            color: #00d2ff;
+            text-decoration: none;
+        }
+
+        footer a:hover {
+            text-decoration: underline;
+        }
+
+        @media (max-width: 1400px) {
+            .sample-row {
+                grid-template-columns: repeat(4, 1fr);
+            }
+        }
+
+        @media (max-width: 900px) {
+            .sample-row {
+                grid-template-columns: repeat(2, 1fr);
+            }
+        }
+
+            header h1 {
+                font-size: 1.8em;
+            }
+
+            .content {
+                padding: 20px;
+            }
+        
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>EvoTSE</h1>
+            <p>Evolving Enrollment for Target Speaker Extraction</p>
+        </header>
+
+        <div class="content">
+            <!-- Abstract Section -->
+            <section id="abstract">
+                <h2>Abstract</h2>
+                <div class="abstract-box">
+                    <p>
+                        Target Speaker Extraction (TSE) aims to isolate a specific speaker's voice from a mixture, guided by a pre-recorded enrollment. While TSE bypasses the global permutation ambiguity of blind source separation, it remains vulnerable to speaker confusion, where models mistakenly extract the interfering speaker. Furthermore, conventional TSE relies on static inference pipeline, where performance is limited by the quality of the fixed enrollment. To overcome these limitations, we propose EvoTSE, an evolving TSE framework in which the enrollment is continuously updated through reliability-filtered retrieval over high-confidence historical estimates. This mechanism reduces speaker confusion and relaxes the quality requirements for pre-recorded enrollment without relying on additional annotated data. Experiments across multiple benchmarks demonstrate that EvoTSE achieves consistent improvements, especially when evaluated on out-of-domain (OOD) scenarios.
+                    </p>
+                </div>
+            </section>
+
+            <!-- Test Set Introduction -->
+            <section id="testset">
+                <h2>Test Sets</h2>
+
+                <div class="audio-section">
+                    <div class="section-title">2.1 Test Set Overview</div>
+                    <div class="dataset-box">
+                        <p>
+                            We evaluate our method on three test sets:
+                        </p>
+                        <ul style="margin: 15px 0 15px 30px;">
+                            <li><strong>WSJ0-2mix:</strong> A standard test set for speaker extraction tasks</li>
+                            <li><strong>Libri2mix-clean:</strong> Another standard benchmark for evaluation</li>
+                            <li><strong>ESD-test:</strong> An emotion-based test set specifically constructed to observe speaker confusion phenomena</li>
+                        </ul>
+
+                        <p>
+                            The ESD-test set is particularly valuable as it allows us to observe significant speaker confusion issues, especially when there is a mismatch between the emotional state of the enrollment audio and the target speaker in the mixture.
+                        </p>
+                    </div>
+                </div>
+
+                <div class="ood-scenarios">
+                    <h4>Out-of-Domain (OOD) Scenarios</h4>
+                    <ul>
+                        <li><strong>Emotional OOD:</strong> Trained on WSJ, tested on ESD — evaluates model's generalization to out-of-domain emotional conditions</li>
+                        <li><strong>Corpus OOD:</strong> Trained on WSJ or WSJ+ESD, tested on Libri2mix-clean — evaluates model's generalization to out-of-domain corpora</li>
+                    </ul>
+                </div>
+
+                <!-- WSJ Samples -->
+                <div class="audio-section">
+                    <div class="section-title">2.2 WSJ0-2mix Test Set</div>
+                    <div class="dataset-box">
+                        <p>The WSJ0-2mix test set is a standard benchmark for speaker extraction. Below are three representative samples:</p>
+
+                        <!-- Sample 1 -->
+                        <div class="sample-row">
+                            <div class="sample-item gt">
+                                <label>GT<br/></label>
+                                <audio controls preload="none" src="audio_samples/wsj/001/gt.wav"></audio>
+                            </div>
+                            <div class="sample-item mix">
+                                <label>Mix<br/></label>
+                                <audio controls preload="none" src="audio_samples/wsj/001/mix.wav"></audio>
+                            </div>
+                            <div class="sample-item init-enroll">
+                                <label>Init Enroll<br/></label>
+                                <audio controls preload="none" src="audio_samples/wsj/001/init_enroll.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsj">
+                                <label>USEF-TFGridNet<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/001/usef_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsjesd">
+                                <label>USEF-TFGridNet<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/001/usef_wsjesd.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsj">
+                                <label>EvoTSE<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/001/evotse_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsjesd">
+                                <label>EvoTSE<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/001/evotse_wsjesd.wav"></audio>
+                            </div>
+                        </div>
+
+                        <!-- Sample 2 -->
+                        <div class="sample-row">
+                            <div class="sample-item gt">
+                                <label>GT<br/></label>
+                                <audio controls preload="none" src="audio_samples/wsj/002/gt.wav"></audio>
+                            </div>
+                            <div class="sample-item mix">
+                                <label>Mix<br/></label>
+                                <audio controls preload="none" src="audio_samples/wsj/002/mix.wav"></audio>
+                            </div>
+                            <div class="sample-item init-enroll">
+                                <label>Init Enroll<br/></label>
+                                <audio controls preload="none" src="audio_samples/wsj/002/init_enroll.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsj">
+                                <label>USEF-TFGridNet<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/002/usef_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsjesd">
+                                <label>USEF-TFGridNet<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/002/usef_wsjesd.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsj">
+                                <label>EvoTSE<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/002/evotse_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsjesd">
+                                <label>EvoTSE<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/002/evotse_wsjesd.wav"></audio>
+                            </div>
+                        </div>
+
+                        <!-- Sample 3 -->
+                        <div class="sample-row">
+                            <div class="sample-item gt">
+                                <label>GT<br/></label>
+                                <audio controls preload="none" src="audio_samples/wsj/003/gt.wav"></audio>
+                            </div>
+                            <div class="sample-item mix">
+                                <label>Mix<br/></label>
+                                <audio controls preload="none" src="audio_samples/wsj/003/mix.wav"></audio>
+                            </div>
+                            <div class="sample-item init-enroll">
+                                <label>Init Enroll<br/></label>
+                                <audio controls preload="none" src="audio_samples/wsj/003/init_enroll.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsj">
+                                <label>USEF-TFGridNet<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/003/usef_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsjesd">
+                                <label>USEF-TFGridNet<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/003/usef_wsjesd.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsj">
+                                <label>EvoTSE<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/003/evotse_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsjesd">
+                                <label>EvoTSE<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/wsj/003/evotse_wsjesd.wav"></audio>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- ESD-test Samples -->
+                <div class="audio-section">
+                    <div class="section-title">2.3 ESD-test Test Set</div>
+                    <div class="dataset-box">
+                        <p>
+                            The ESD-test set is specifically constructed to observe speaker confusion phenomena. It contains various emotional conditions (Angry, Happy, Neutral, Sad, Surprise) and allows us to evaluate how emotional mismatch affects extraction performance.
+                        </p>
+                        <div class="note">
+                            <strong>Note:</strong> Speaker confusion is particularly evident in this test set when there's emotional mismatch between enrollment and target.
+                        </div>
+
+                        <!-- Sample 1 -->
+                        <div class="sample-row">
+                            <div class="sample-item gt">
+                                <label>GT<br/></label>
+                                <audio controls preload="none" src="audio_samples/esd-test/001/gt.wav"></audio>
+                            </div>
+                            <!-- <div class="sample-item infer">
+                                <label>Infer</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/001/infer.wav"></audio>
+                            </div> -->
+                            <div class="sample-item mix">
+                                <label>Mix<br/></label>
+                                <audio controls preload="none" src="audio_samples/esd-test/001/mix.wav"></audio>
+                            </div>
+                            <div class="sample-item init-enroll">
+                                <label>Init Enroll<br/></label>
+                                <audio controls preload="none" src="audio_samples/esd-test/001/init_enroll.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsj">
+                                <label>USEF-TFGridNet<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/001/usef_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsjesd">
+                                <label>USEF-TFGridNet<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/001/usef_wsjesd.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsj">
+                                <label>EvoTSE<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/001/evotse_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsjesd">
+                                <label>EvoTSE<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/001/evotse_wsjesd.wav"></audio>
+                            </div>
+                        </div>
+
+                        <!-- Sample 2 -->
+                        <div class="sample-row">
+                            <div class="sample-item gt">
+                                <label>GT<br/></label>
+                                <audio controls preload="none" src="audio_samples/esd-test/002/gt.wav"></audio>
+                            </div>
+                            <!-- <div class="sample-item infer">
+                                <label>Infer</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/002/infer.wav"></audio>
+                            </div> -->
+                            <div class="sample-item mix">
+                                <label>Mix<br/></label>
+                                <audio controls preload="none" src="audio_samples/esd-test/002/mix.wav"></audio>
+                            </div>
+                            <div class="sample-item init-enroll">
+                                <label>Init Enroll<br/></label>
+                                <audio controls preload="none" src="audio_samples/esd-test/002/init_enroll.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsj">
+                                <label>USEF-TFGridNet<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/002/usef_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsjesd">
+                                <label>USEF-TFGridNet<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/002/usef_wsjesd.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsj">
+                                <label>EvoTSE<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/002/evotse_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsjesd">
+                                <label>EvoTSE<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/002/evotse_wsjesd.wav"></audio>
+                            </div>
+                        </div>
+
+                        <!-- Sample 3 -->
+                        <div class="sample-row">
+                            <div class="sample-item gt">
+                                <label>GT<br/></label>
+                                <audio controls preload="none" src="audio_samples/esd-test/003/gt.wav"></audio>
+                            </div>
+                            <!-- <div class="sample-item infer">
+                                <label>Infer</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/003/infer.wav"></audio>
+                            </div> -->
+                            <div class="sample-item mix">
+                                <label>Mix<br/></label>
+                                <audio controls preload="none" src="audio_samples/esd-test/003/mix.wav"></audio>
+                            </div>
+                            <div class="sample-item init-enroll">
+                                <label>Init Enroll<br/></label>
+                                <audio controls preload="none" src="audio_samples/esd-test/003/init_enroll.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsj">
+                                <label>USEF-TFGridNet<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/003/usef_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsjesd">
+                                <label>USEF-TFGridNet<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/003/usef_wsjesd.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsj">
+                                <label>EvoTSE<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/003/evotse_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsjesd">
+                                <label>EvoTSE<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/esd-test/003/evotse_wsjesd.wav"></audio>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Libri2mix-clean Samples -->
+                <div class="audio-section">
+                    <div class="section-title">2.4 Libri2mix-clean Test Set</div>
+                    <div class="dataset-box">
+                        <p>
+                            Libri2mix-clean is another standard benchmark for evaluating speaker extraction in out-of-domain scenarios. It reflects the model's generalization ability to unseen corpora.
+                        </p>
+
+                        <!-- Sample 1 -->
+                        <div class="sample-row">
+                            <div class="sample-item gt">
+                                <label>GT<br/></label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/001/gt.wav"></audio>
+                            </div>
+                            <!-- <div class="sample-item infer">
+                                <label>Infer</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/001/infer.wav"></audio>
+                            </div> -->
+                            <div class="sample-item mix">
+                                <label>Mix<br/></label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/001/mix.wav"></audio>
+                            </div>
+                            <div class="sample-item init-enroll">
+                                <label>Init Enroll<br/></label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/001/init_enroll.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsj">
+                                <label>USEF-TFGridNet<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/001/usef_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsjesd">
+                                <label>USEF-TFGridNet<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/001/usef_wsjesd.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsj">
+                                <label>EvoTSE<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/001/evotse_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsjesd">
+                                <label>EvoTSE<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/001/evotse_wsjesd.wav"></audio>
+                            </div>
+                        </div>
+
+                        <!-- Sample 2 -->
+                        <div class="sample-row">
+                            <div class="sample-item gt">
+                                <label>GT<br/></label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/002/gt.wav"></audio>
+                            </div>
+                            <!-- <div class="sample-item infer">
+                                <label>Infer</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/002/infer.wav"></audio>
+                            </div> -->
+                            <div class="sample-item mix">
+                                <label>Mix<br/></label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/002/mix.wav"></audio>
+                            </div>
+                            <div class="sample-item init-enroll">
+                                <label>Init Enroll<br/></label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/002/init_enroll.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsj">
+                                <label>USEF-TFGridNet<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/002/usef_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsjesd">
+                                <label>USEF-TFGridNet<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/002/usef_wsjesd.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsj">
+                                <label>EvoTSE<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/002/evotse_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsjesd">
+                                <label>EvoTSE<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/002/evotse_wsjesd.wav"></audio>
+                            </div>
+                        </div>
+
+                        <!-- Sample 3 -->
+                        <div class="sample-row">
+                            <div class="sample-item gt">
+                                <label>GT<br/></label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/003/gt.wav"></audio>
+                            </div>
+                            <!-- <div class="sample-item infer">
+                                <label>Infer</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/003/infer.wav"></audio>
+                            </div> -->
+                            <div class="sample-item mix">
+                                <label>Mix<br/></label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/003/mix.wav"></audio>
+                            </div>
+                            <div class="sample-item init-enroll">
+                                <label>Init Enroll<br/></label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/003/init_enroll.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsj">
+                                <label>USEF-TFGridNet<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/003/usef_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item usef-wsjesd">
+                                <label>USEF-TFGridNet<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/003/usef_wsjesd.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsj">
+                                <label>EvoTSE<br>(WSJ)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/003/evotse_wsj.wav"></audio>
+                            </div>
+                            <div class="sample-item evotse-wsjesd">
+                                <label>EvoTSE<br>(WSJ+ESD)</label>
+                                <audio controls preload="none" src="audio_samples/libri2mix-clean/003/evotse_wsjesd.wav"></audio>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+        </div>
+
+        <footer>
+            <p>For more details, please refer to the <a href="https://anonymous.4open.science/r/EvoTSE-22C4">GitHub Repository</a></p>
+            <p>&copy; 2026 EvoTSE</p>
+        </footer>
+    </div>
+</body>
+</html>
