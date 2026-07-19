@@ -62,11 +62,14 @@ def scan_emilia(
     min_utterances: int,
     show_progress: bool = True,
 ) -> tuple[List[dict], dict]:
+    print("进入scan")
     language_dir = root / language
+    print(language_dir)
     if not language_dir.is_dir():
         raise FileNotFoundError(f"Emilia language directory does not exist: {language_dir}")
 
-    jsonl_paths = sorted(language_dir.rglob("*.jsonl"))
+    jsonl_paths = sorted(language_dir.glob("*.jsonl"))
+    print(jsonl_paths)
     if not jsonl_paths:
         raise FileNotFoundError(f"No jsonl files found below: {language_dir}")
 
