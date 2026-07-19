@@ -11,13 +11,25 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, List, Sequence
 
+from tqdm.auto import tqdm
+
 
 ORDER_RE = re.compile(r"_W(\d+)$")
 
 
-def _write_jsonl(path: Path, rows: Iterable[dict]) -> None:
+def _write_jsonl(
+    path: Path, rows: Iterable[dict], show_progress: bool = True
+) -> None:
+    total = len(rows) if hasattr(rows, "__len__") else None
     with path.open("w", encoding="utf-8") as handle:
-        for row in rows:
+        for row in tqdm(
+            rows,
+            total=total,
+            desc=f"Writing {path.name}",
+            unit="row",
+            dynamic_ncols=True,
+            disable=not show_progress,
+        ):
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
@@ -48,6 +60,7 @@ def scan_emilia(
     min_duration: float,
     max_duration: float,
     min_utterances: int,
+    show_progress: bool = True,
 ) -> tuple[List[dict], dict]:
     language_dir = root / language
     if not language_dir.is_dir():
@@ -60,9 +73,24 @@ def scan_emilia(
     rejected = Counter()
     accepted: List[dict] = []
     seen_ids = set()
-    for jsonl_path in jsonl_paths:
+    file_progress = tqdm(
+        jsonl_paths,
+        desc="Scanning JSONL files",
+        unit="file",
+        dynamic_ncols=True,
+        disable=not show_progress,
+    )
+    utterance_progress = tqdm(
+        desc="Scanning utterances",
+        unit="utt",
+        dynamic_ncols=True,
+        disable=not show_progress,
+    )
+    for jsonl_path in file_progress:
+        file_progress.set_postfix_str(jsonl_path.name, refresh=False)
         with jsonl_path.open("r", encoding="utf-8") as handle:
             for line_number, line in enumerate(handle, 1):
+                utterance_progress.update(1)
                 try:
                     item = json.loads(line)
                     utterance_id = str(item["id"])
@@ -103,9 +131,20 @@ def scan_emilia(
                     "order": int(order_match.group(1)) if order_match else -1,
                 })
                 seen_ids.add(utterance_id)
+        utterance_progress.set_postfix(
+            accepted=len(accepted), rejected=sum(rejected.values()), refresh=False
+        )
+    file_progress.close()
+    utterance_progress.close()
 
     by_speaker: Dict[str, List[dict]] = defaultdict(list)
-    for item in accepted:
+    for item in tqdm(
+        accepted,
+        desc="Grouping speakers",
+        unit="utt",
+        dynamic_ncols=True,
+        disable=not show_progress,
+    ):
         by_speaker[item["speaker"]].append(item)
     eligible_speakers = {
         speaker for speaker, items in by_speaker.items() if len(items) >= min_utterances
@@ -125,7 +164,9 @@ def scan_emilia(
     return accepted, stats
 
 
-def split_speakers(records: Sequence[dict], seed: int) -> Dict[str, List[dict]]:
+def split_speakers(
+    records: Sequence[dict], seed: int, show_progress: bool = True
+) -> Dict[str, List[dict]]:
     speakers = sorted({item["speaker"] for item in records})
     num_speakers = len(speakers)
     eval_count = min(max(round(num_speakers * 0.025), 100), 1000, num_speakers // 10)
@@ -139,7 +180,13 @@ def split_speakers(records: Sequence[dict], seed: int) -> Dict[str, List[dict]]:
     valid_speakers = set(speakers[:eval_count])
     test_speakers = set(speakers[eval_count:2 * eval_count])
     split = {"train": [], "valid": [], "test": []}
-    for item in records:
+    for item in tqdm(
+        records,
+        desc="Assigning speaker splits",
+        unit="utt",
+        dynamic_ncols=True,
+        disable=not show_progress,
+    ):
         speaker = item["speaker"]
         name = "valid" if speaker in valid_speakers else "test" if speaker in test_speakers else "train"
         split[name].append(item)
@@ -255,6 +302,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stage1-test-recipes", type=int, default=2000)
     parser.add_argument("--stage2-valid-recipes", type=int, default=200)
     parser.add_argument("--stage2-test-recipes", type=int, default=200)
+    parser.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
     return parser.parse_args()
 
 
@@ -271,11 +319,16 @@ def main() -> None:
         min_duration=args.min_duration,
         max_duration=args.max_duration,
         min_utterances=args.min_utterances,
+        show_progress=not args.no_progress,
     )
-    split = split_speakers(records, args.seed)
+    split = split_speakers(records, args.seed, show_progress=not args.no_progress)
     summary = {"scan": scan_stats, "splits": {}}
     for split_name, split_records in split.items():
-        _write_jsonl(output / f"{split_name}.jsonl", split_records)
+        _write_jsonl(
+            output / f"{split_name}.jsonl",
+            split_records,
+            show_progress=not args.no_progress,
+        )
         summary["splits"][split_name] = {
             "utterances": len(split_records),
             "speakers": len({item["speaker"] for item in split_records}),
@@ -290,10 +343,12 @@ def main() -> None:
         _write_jsonl(
             output / f"{split_name}_stage1_recipes.jsonl",
             make_stage1_recipes(split_records, stage1_count, recipe_seed, 4.0, 3.0),
+            show_progress=not args.no_progress,
         )
         _write_jsonl(
             output / f"{split_name}_stage2_recipes.jsonl",
             make_stage2_recipes(split_records, stage2_count, recipe_seed + 1, args.stage2_n, 1.8),
+            show_progress=not args.no_progress,
         )
 
     summary["config"] = {

@@ -33,8 +33,12 @@ Experiments across multiple benchmarks (WSJ, ESD, Libri2Mix) demonstrate that Ev
 Install required dependencies:
 
 ```bash
-pip install -r reqirement.txt
+pip install -r requirement.txt
 pip install git+https://github.com/wenet-e2e/wespeaker.git
+git clone https://github.com/WangHelin1997/SoloSpeech
+cd SoloSpeech/
+pip install -r requirements.txt
+pip install .
 ```
 
 ### 2.2 Data Preparation

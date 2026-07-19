@@ -55,15 +55,17 @@ class PrepareEmiliaTest(unittest.TestCase):
                         "duration": 5.0,
                         "dnsmos": 4.0,
                     }) + "\n")
-            rows, stats = scan_emilia(root, "ZH", 3.0, 4.0, 30.0, 9)
+            rows, stats = scan_emilia(
+                root, "ZH", 3.0, 4.0, 30.0, 9, show_progress=False
+            )
             self.assertEqual(len(rows), 9)
             self.assertEqual(stats["eligible_speakers"], 1)
             self.assertTrue(rows[0]["wav"].startswith("ZH/"))
 
     def test_split_is_deterministic_and_speaker_disjoint(self):
         rows = _records()
-        first = split_speakers(rows, 3407)
-        second = split_speakers(rows, 3407)
+        first = split_speakers(rows, 3407, show_progress=False)
+        second = split_speakers(rows, 3407, show_progress=False)
         self.assertEqual(first, second)
         speaker_sets = {
             name: {item["speaker"] for item in items} for name, items in first.items()
