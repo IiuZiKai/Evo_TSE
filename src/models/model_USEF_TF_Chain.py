@@ -64,10 +64,14 @@ class SequentialTar_Model(nn.Module):
         num_layers=6,
         eps=1e-5,
 
+        update_aux=True,
         pre_init_aux=False,
+        input_sample_rate=8000,
         speaker_net_sr=16000,
         max_buffer_num=None,
         speaker_model_dir=None,
+        emotion_model_dir="iic/emotion2vec_plus_large",
+        emotion_hub="hf",
         silence_removal_enabled=True,
         silence_removal_frame_size=0.025,
         silence_removal_frame_shift=0.01,
@@ -78,13 +82,13 @@ class SequentialTar_Model(nn.Module):
         tar_model_cls="models.model_USEF_TFGridNet.Tar_Model",
         tar_model_cfg=None,
 
-        classifier_cls="models.local.classifier_api.FeatureClassifier",
+        classifier_cls="models.evo_comp.classifier_api.ThresholdClassifier",
         classifier_cfg=None,
-        aux_selector_cls="models.local.aux_selector.TopKSelector",
+        aux_selector_cls="models.evo_comp.aux_selector.TopKSelector",
         aux_selector_cfg=None,
-        aux_builder_cls="models.local.aux_builder.DefaultAuxBuilder",
+        aux_builder_cls="models.evo_comp.aux_builder.DefaultAuxBuilder",
         aux_builder_cfg=None,
-        aux_replacer_cls="models.local.aux_replacer.DefaultReplacer",
+        aux_replacer_cls="models.evo_comp.aux_replacer.DefaultReplacer",
         aux_replacer_cfg=None,
     ):
         super(SequentialTar_Model, self).__init__()
@@ -116,10 +120,10 @@ class SequentialTar_Model(nn.Module):
         # emotion model
         # available_models = "iic/emotion2vec_plus_large",
         self.emotion_model = AutoModel(
-                                    model='iic/emotion2vec_plus_large',
-                                    hub="hf",  # "ms" or "modelscope" for China mainland users; "hf" or "huggingface" for other overseas users
-                                    disable_update=True,
-                                )
+            model=emotion_model_dir,
+            hub=emotion_hub,
+            disable_update=True,
+        ) if emotion_model_dir else None
         
 
         self.cls_loss_fn = nn.CrossEntropyLoss()
@@ -192,7 +196,9 @@ class SequentialTar_Model(nn.Module):
         self.n_freqs = n_freqs
 
         self.pre_init_aux = pre_init_aux
+        self.update_aux = bool(update_aux)
 
+        self.input_sample_rate = int(input_sample_rate)
         self.speaker_net_sr = speaker_net_sr
         self.silence_removal_enabled = silence_removal_enabled
         self.silence_removal_frame_size = silence_removal_frame_size
@@ -398,7 +404,9 @@ class SequentialTar_Model(nn.Module):
         return result
     
     def set_sim_throld(self, sim_throld):
-        pass
+        if self.classifier is None or not hasattr(self.classifier, 'decision_threshold'):
+            raise AttributeError("Configured classifier does not expose decision_threshold")
+        self.classifier.decision_threshold = float(sim_throld)
 
     def _compute_speaker_embedding(self, audio, sample_rate=8000):
        
@@ -419,9 +427,6 @@ class SequentialTar_Model(nn.Module):
         
             audio = audio.to(torch.float32)
 
-            if audio.size(0) > 1:
-                audio = audio.mean(dim=0, keepdim=True)
-         
             speaker_model_was_training = self.speaker.model.training if hasattr(self.speaker, 'model') else False
             if speaker_model_was_training:
                 self.speaker.model.eval()
@@ -433,7 +438,9 @@ class SequentialTar_Model(nn.Module):
                     embedding = self.speaker.extract_embedding_from_pcm(waveform, sample_rate)
                     
                     if embedding is not None:
-                        embeddings.append(embedding)
+                        if not isinstance(embedding, torch.Tensor):
+                            embedding = torch.as_tensor(embedding)
+                        embeddings.append(embedding.squeeze())
             finally:
 
                 if speaker_model_was_training:
@@ -556,8 +563,15 @@ class SequentialTar_Model(nn.Module):
         emo_sim_vec = {}
         spk_sim_vec = {}
         # init
-        init_spk = self.aux_buffer_list.get('init_aux', {}).get('spk_emb', None).to(mix_spk_emb.device)
-        init_emo = self.aux_buffer_list.get('init_aux', {}).get('emo_emb', None).to(mix_spk_emb.device)
+        device = mix_spk_emb.device if isinstance(mix_spk_emb, torch.Tensor) else (
+            mix_emo_emb.device if isinstance(mix_emo_emb, torch.Tensor) else None
+        )
+        init_spk = self.aux_buffer_list.get('init_aux', {}).get('spk_emb', None)
+        init_emo = self.aux_buffer_list.get('init_aux', {}).get('emo_emb', None)
+        if isinstance(init_spk, torch.Tensor) and device is not None:
+            init_spk = init_spk.to(device)
+        if isinstance(init_emo, torch.Tensor) and device is not None:
+            init_emo = init_emo.to(device)
         if init_spk is not None and mix_spk_emb is not None:
             val = self._cosine_sim(mix_spk_emb, init_spk)
             if val is not None:
@@ -570,8 +584,12 @@ class SequentialTar_Model(nn.Module):
         for k, entry in self.aux_buffer_list.get('est_aux', {}).items():
             if k == 'init':
                 continue
-            spk = entry.get('spk_emb', None).to(mix_spk_emb.device)
-            emo = entry.get('emo_emb', None).to(mix_spk_emb.device)
+            spk = entry.get('spk_emb', None)
+            emo = entry.get('emo_emb', None)
+            if isinstance(spk, torch.Tensor) and device is not None:
+                spk = spk.to(device)
+            if isinstance(emo, torch.Tensor) and device is not None:
+                emo = emo.to(device)
             if spk is not None and mix_spk_emb is not None:
                 val = self._cosine_sim(mix_spk_emb, spk)
                 if val is not None:
@@ -618,6 +636,10 @@ class SequentialTar_Model(nn.Module):
         else:
             is_list_input = False
             B, N, T = input.shape
+        if B != 1:
+            raise ValueError(
+                "SequentialTar_Model maintains one memory bank and therefore requires batch size 1"
+            )
         
         est_list = []
         aux_list = []
@@ -626,7 +648,7 @@ class SequentialTar_Model(nn.Module):
         if self.pre_init_aux:
             with torch.no_grad():
                 info['init_aux_bef_tar.wav'] = aux.clone().detach().cpu()
-                aux = self._remove_silence(aux,sr=8000)
+                aux = self._remove_silence(aux, sr=self.input_sample_rate)
                 current_aux = self.tar_model(aux, aux)  # (B, T)
                 current_aux = self.declip(current_aux)
                 info['init_aux_after_tar.wav'] = current_aux.clone().detach().cpu()
@@ -643,8 +665,12 @@ class SequentialTar_Model(nn.Module):
         }
         cls_losses = []
 
-        init_spk_emb = self._compute_speaker_embedding(current_aux, sample_rate=8000)
-        init_emo_emb, init_emo_label = self._compute_emotion_embedding(current_aux, sample_rate=8000, tag="init")
+        init_spk_emb = self._compute_speaker_embedding(current_aux, sample_rate=self.input_sample_rate)
+        init_emo_emb, init_emo_label = self._compute_emotion_embedding(current_aux, sample_rate=self.input_sample_rate, tag="init")
+        if init_spk_emb is None:
+            raise RuntimeError("Failed to compute the initial enrollment speaker embedding")
+        if init_emo_emb is None:
+            raise RuntimeError("Failed to compute the initial enrollment emotion embedding")
         self.aux_buffer_list['init_aux']['wav'] = current_aux.clone().detach().cpu()
         self.aux_buffer_list['init_aux']['spk_emb'] = init_spk_emb.clone().detach().cpu() if isinstance(init_spk_emb, torch.Tensor) else None
         self.aux_buffer_list['init_aux']['emo_emb'] = init_emo_emb.clone().detach().cpu() if isinstance(init_emo_emb, torch.Tensor) else None
@@ -664,8 +690,10 @@ class SequentialTar_Model(nn.Module):
                 current_mix = input[:, n, :]  
             
             
-            mix_spk_emb = self._compute_speaker_embedding(current_mix, sample_rate=8000)
-            mix_emo_emb, mix_emo_label = self._compute_emotion_embedding(current_mix, sample_rate=8000, tag=f"mix_{n}")
+            mix_spk_emb = self._compute_speaker_embedding(current_mix, sample_rate=self.input_sample_rate)
+            mix_emo_emb, mix_emo_label = self._compute_emotion_embedding(current_mix, sample_rate=self.input_sample_rate, tag=f"mix_{n}")
+            if mix_spk_emb is None or mix_emo_emb is None:
+                raise RuntimeError(f"Failed to compute mixture embeddings at sequence step {n}")
 
             # import pdb;pdb.set_trace()
             emo_sim_vec, spk_sim_vec = self._mix_aux_sim_vectors(mix_spk_emb, mix_emo_emb)
@@ -694,7 +722,7 @@ class SequentialTar_Model(nn.Module):
             est_list.append(est)
             est_full = est
   
-            est = self._remove_silence(est,sr=8000)
+            est = self._remove_silence(est, sr=self.input_sample_rate)
             
             info[f'N{n}'] = info.get(f'N{n}', {})
             info[f'N{n}']['aux.wav'] = current_aux_for_mix.clone().detach().cpu()
@@ -703,8 +731,10 @@ class SequentialTar_Model(nn.Module):
             info[f'N{n}']['est.wav'] = est.clone().detach().cpu()
             
             est_key = f"est_{n:04d}"
-            est_spk_emb = self._compute_speaker_embedding(est, sample_rate=8000)
-            est_emo_emb, est_emo_label = self._compute_emotion_embedding(est, sample_rate=8000, tag=est_key)
+            est_spk_emb = self._compute_speaker_embedding(est, sample_rate=self.input_sample_rate)
+            est_emo_emb, est_emo_label = self._compute_emotion_embedding(est, sample_rate=self.input_sample_rate, tag=est_key)
+            if est_spk_emb is None or est_emo_emb is None:
+                raise RuntimeError(f"Failed to compute estimate embeddings at sequence step {n}")
             info[f'N{n}']['mix.emotion'] = mix_emo_label
             info[f'N{n}']['est.emotion'] = est_emo_label
 
@@ -749,7 +779,7 @@ class SequentialTar_Model(nn.Module):
             info[f'N{n}']['should_update.txt'] = should_update
 
             accepted_to_buffer = False
-            if should_update:
+            if should_update and self.update_aux:
                 replacer_output = self.aux_replacer({
                     'aux_buffer_list': self.aux_buffer_list,
                     'max_buffer_num': self.max_buffer_num,

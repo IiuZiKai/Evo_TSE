@@ -1,13 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
 
 config=$1
 cuda=$2
 port=$3
-CUDA_VISIBLE_DEVICES=$cuda \
+IFS=',' read -r -a devices <<< "$cuda"
+nproc=${#devices[@]}
+
+CUDA_VISIBLE_DEVICES="$cuda" \
 torchrun \
     --nnodes=1 \
-    --nproc_per_node=4 \
+    --nproc_per_node="$nproc" \
     --master_addr=localhost \
-    --master_port=$port \
+    --master_port="$port" \
     ./train.py \
-    --config $config \
+    --config "$config" \
     --trainer evo

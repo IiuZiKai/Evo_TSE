@@ -20,6 +20,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from dataset.data import tr_dataset, te_dataset
 from dataset.data_group import tr_dataset_group, te_dataset_group
+from dataset.emilia import EmiliaTSEDataset, EmiliaTSEGroupDataset
 
 SEED = 3407
 random.seed(SEED)
@@ -72,7 +73,56 @@ def main(config, args):
 
     dataset_type = config.get('dataset_type', 'normal')  
     
-    if dataset_type == 'group':
+    if dataset_type in ('emilia', 'emilia_group'):
+        manifest_dir = config['manifest_dir']
+        common_kwargs = {
+            'emilia_root': config['emilia_root'],
+            'sample_rate': config['sample_rate'],
+            'seed': config.get('seed', SEED),
+            'snr_db_min': config.get('snr_db', [-5.0, 5.0])[0],
+            'snr_db_max': config.get('snr_db', [-5.0, 5.0])[1],
+        }
+        if dataset_type == 'emilia':
+            logger.info("Using online Emilia Stage-I mixtures")
+            trainset = EmiliaTSEDataset(
+                manifest_path=os.path.join(manifest_dir, config.get('train_manifest', 'train.jsonl')),
+                duration=config['duration'],
+                aux_duration=config.get('aux_duration', 3.0),
+                samples_per_epoch=config.get('train_samples_per_epoch', 100000),
+                **common_kwargs,
+            )
+            validset = EmiliaTSEDataset(
+                manifest_path=os.path.join(manifest_dir, config.get('valid_manifest', 'valid.jsonl')),
+                recipe_path=os.path.join(
+                    manifest_dir, config.get('valid_recipe', 'valid_stage1_recipes.jsonl')
+                ),
+                duration=config['duration'],
+                aux_duration=config.get('aux_duration', 3.0),
+                samples_per_epoch=1,
+                **common_kwargs,
+            )
+        else:
+            if config['batch_size'] != 1 or config['valid_batch_size'] != 1:
+                raise ValueError("Emilia EvoTSE Stage-II requires batch_size=valid_batch_size=1")
+            logger.info(f"Using online Emilia Stage-II groups, N={config['N']}")
+            trainset = EmiliaTSEGroupDataset(
+                manifest_path=os.path.join(manifest_dir, config.get('train_manifest', 'train.jsonl')),
+                n=config['N'],
+                duration=config['duration'],
+                samples_per_epoch=config.get('train_samples_per_epoch', 10000),
+                **common_kwargs,
+            )
+            validset = EmiliaTSEGroupDataset(
+                manifest_path=os.path.join(manifest_dir, config.get('valid_manifest', 'valid.jsonl')),
+                recipe_path=os.path.join(
+                    manifest_dir, config.get('valid_recipe', 'valid_stage2_recipes.jsonl')
+                ),
+                n=config['N'],
+                duration=config['duration'],
+                samples_per_epoch=1,
+                **common_kwargs,
+            )
+    elif dataset_type == 'group':
      
         if 'spk_group_json' not in config:
             raise ValueError("Using dataset_group requires spk_group_json parameter in config")
@@ -127,7 +177,7 @@ def main(config, args):
             # sampler=None,
     )
     
-    val_sampler = DistributedSampler(validset)
+    val_sampler = DistributedSampler(validset, shuffle=False)
     validloader = DataLoader(
             dataset=validset, 
             batch_size=config['valid_batch_size'],
@@ -167,15 +217,6 @@ def main(config, args):
         if isinstance(model, SequentialTar_Model):
             logger.info(f'Loading Tar_Model weights from {load_tar_model_from}')
             model.load_Tar_Model(load_tar_model_from)
-            
-            # dummpy forward to initialize any lazy modules
-            dummy_input = torch.randn(1, 2,config['sample_rate'] * 4).to(device)  # 4 seconds of dummy input
-            dummy_aux = torch.randn(1, config['sample_rate'] * 4).to(device)    
-            dummy_ref = torch.randn(1, 2, config['sample_rate'] * 4).to(device)
-            model.eval()
-            with torch.no_grad():
-                _ = model(dummy_input, dummy_aux, dummy_ref)
-            model.train()
             logger.info(f'Successfully loaded Tar_Model weights from {load_tar_model_from}')
         else:
             logger.warning(f'load_tar_model_from is specified but model is not SequentialTar_Model, skipping...')

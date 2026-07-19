@@ -9,6 +9,7 @@ import soundfile as sf
 import json
 from PIL import Image
 
+from utils.losses import batchMean_sisnrLoss
 
 from torch.optim.lr_scheduler import ReduceLROnPlateau,LinearLR, SequentialLR,LambdaLR
 class Trainer(object):
@@ -42,6 +43,7 @@ class Trainer(object):
         if self.rank == 0:
             os.makedirs(self.samples_dir, exist_ok=True)
         self.samples_save_count = 0 
+        self.max_samples_per_epoch = config.get('max_samples_per_epoch', 0)
         self.sample_rate = config.get('sample_rate', 8000) 
         
 
@@ -51,6 +53,32 @@ class Trainer(object):
             self.hop_length = config['STFT'].get('hop_length', 64)
         else:
             self.hop_length = 64
+
+    def _set_data_epoch(self, epoch):
+        sampler = getattr(self.tr_loader, 'sampler', None)
+        if hasattr(sampler, 'set_epoch'):
+            sampler.set_epoch(epoch)
+        dataset = getattr(self.tr_loader, 'dataset', None)
+        if hasattr(dataset, 'set_epoch'):
+            dataset.set_epoch(epoch)
+
+    def _save_sample_data(self, mixture, source, estimate, epoch, index, split, embd=None):
+        sample_dir = os.path.join(
+            self.samples_dir, f'epoch_{epoch:04d}', f'{split}_{index:04d}'
+        )
+        os.makedirs(sample_dir, exist_ok=True)
+        mix = mixture[0].detach().cpu()
+        ref = source[0].detach().cpu()
+        est = estimate[0].detach().cpu()
+        for step in range(mix.shape[0]):
+            sf.write(os.path.join(sample_dir, f'{step:02d}_mix.wav'), mix[step].numpy(), self.sample_rate)
+            sf.write(os.path.join(sample_dir, f'{step:02d}_ref.wav'), ref[step].numpy(), self.sample_rate)
+            sf.write(os.path.join(sample_dir, f'{step:02d}_est.wav'), est[step].numpy(), self.sample_rate)
+        if isinstance(embd, (list, tuple)):
+            for step, aux in enumerate(embd):
+                if isinstance(aux, torch.Tensor):
+                    aux_wav = aux[0].detach().cpu().numpy() if aux.dim() > 1 else aux.detach().cpu().numpy()
+                    sf.write(os.path.join(sample_dir, f'{step:02d}_aux.wav'), aux_wav, self.sample_rate)
     
     def _run_train_epoch(self, epoch):
 
@@ -116,6 +144,8 @@ class Trainer(object):
 
         start = time.time()
         total_loss = 0
+        total_sisnr = 0
+        total_sisnri = 0
         data_loader = self.cv_loader
 
         for i, (data) in enumerate(data_loader):
@@ -136,6 +166,8 @@ class Trainer(object):
             aux_list = model_output['aux_list']
             loss_dict = model_output['loss_dict']
             loss = loss_dict['total_loss']
+            sisnr_loss = loss_dict['sisdr_loss']
+            mixture_loss = batchMean_sisnrLoss(mixture, source)
             
             if self.rank == 0 and i < self.max_samples_per_epoch:
                 self._save_sample_data(
@@ -145,6 +177,8 @@ class Trainer(object):
               
 
             total_loss += loss.item()
+            total_sisnr += -sisnr_loss.item()
+            total_sisnri += mixture_loss.item() - sisnr_loss.item()
 
             if i % self.print_freq == 0:
                 self.logger.info('Epoch {0:3d} | Iter {1:5d} | Average Valid Loss {2:3.3f} | '
@@ -152,9 +186,23 @@ class Trainer(object):
                         epoch + 1, i + 1, total_loss / (i + 1),
                         loss.item(), 1000 * (time.time() - start) / (i + 1)))
         
+        stats = torch.tensor(
+            [total_loss, total_sisnr, total_sisnri, i + 1],
+            dtype=torch.float64,
+            device=mixture.device,
+        )
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.SUM)
+        total_loss, total_sisnr, total_sisnri, sample_count = stats.tolist()
         torch.cuda.empty_cache()
 
-        return total_loss / (i + 1)
+        if self.rank == 0:
+            self.logger.info(
+                'Valid metrics | SI-SNR %.3f dB | SI-SNRi %.3f dB',
+                total_sisnr / sample_count, total_sisnri / sample_count
+            )
+
+        return total_loss / sample_count
     
     def train(self):
        
@@ -162,6 +210,7 @@ class Trainer(object):
         for epoch in range(self.start_epoch, self.epochs):
          
             self.samples_save_count = 0
+            self._set_data_epoch(epoch)
 
             optim_state = self.optimizer.state_dict()
             self.logger.info('epoch start Learning rate: {lr:.6f}'.format(lr=optim_state['param_groups'][0]['lr']))

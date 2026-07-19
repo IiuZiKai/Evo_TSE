@@ -87,16 +87,16 @@ MaskNet: !new:models.model_USEF_TF_Chain.SequentialTar_Model
 
     max_buffer_num: 16
     
-    classifier_cls: models.local.classifier_api.ThresholdClassifier
+    classifier_cls: models.evo_comp.classifier_api.ThresholdClassifier
     classifier_cfg: 
         decision_threshold: 0.75
 
-    aux_builder_cls: models.local.aux_builder.SampleSegmentAuxBuilder
+    aux_builder_cls: models.evo_comp.aux_builder.SampleSegmentAuxBuilder
     aux_builder_cfg:
         clip_ratio: 1.0
         segment_len: 500
 
-    aux_selector_cls: models.local.aux_selector.TopKSelector
+    aux_selector_cls: models.evo_comp.aux_selector.TopKSelector
     aux_selector_cfg:
         top_k: 3
 

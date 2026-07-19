@@ -1,0 +1,334 @@
+"""Online target-speaker mixtures built from Emilia clean utterances."""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+from collections import defaultdict
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import Dataset
+
+
+def _read_jsonl(path: Path) -> List[dict]:
+    rows = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON in {path}:{line_number}: {exc}") from exc
+    if not rows:
+        raise ValueError(f"JSONL file is empty: {path}")
+    return rows
+
+
+class _EmiliaBase(Dataset):
+    def __init__(
+        self,
+        emilia_root: str,
+        manifest_path: str,
+        sample_rate: int,
+        samples_per_epoch: int,
+        seed: int = 3407,
+        recipe_path: Optional[str] = None,
+    ) -> None:
+        self.root = Path(emilia_root)
+        self.manifest_path = Path(manifest_path)
+        self.sample_rate = int(sample_rate)
+        self.samples_per_epoch = int(samples_per_epoch)
+        self.seed = int(seed)
+        self.epoch = 0
+
+        self.records = _read_jsonl(self.manifest_path)
+        self.by_id = {str(item["id"]): item for item in self.records}
+        if len(self.by_id) != len(self.records):
+            raise ValueError(f"Duplicate utterance IDs in {self.manifest_path}")
+        grouped: Dict[str, List[dict]] = defaultdict(list)
+        for item in self.records:
+            grouped[str(item["speaker"])].append(item)
+        for items in grouped.values():
+            items.sort(key=lambda row: (int(row.get("order", -1)), str(row["id"])))
+        self.by_speaker = dict(grouped)
+        self.speakers = sorted(self.by_speaker)
+        if len(self.speakers) < 2:
+            raise ValueError("Emilia TSE datasets require at least two speakers")
+
+        self.recipes = _read_jsonl(Path(recipe_path)) if recipe_path else None
+
+    def __len__(self) -> int:
+        return len(self.recipes) if self.recipes is not None else self.samples_per_epoch
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def _rng(self, index: int) -> random.Random:
+        return random.Random(self.seed + self.epoch * 1_000_003 + int(index))
+
+    def _path(self, item: dict) -> Path:
+        path = Path(str(item["wav"]))
+        return path if path.is_absolute() else self.root / path
+
+    def _decode(self, item: dict) -> torch.Tensor:
+        path = self._path(item)
+        torchaudio_error = None
+        try:
+            import torchaudio
+
+            waveform, source_rate = torchaudio.load(str(path))
+            waveform = waveform.to(torch.float32)
+            if waveform.dim() == 2:
+                waveform = waveform.mean(dim=0)
+            if int(source_rate) != self.sample_rate:
+                waveform = torchaudio.functional.resample(
+                    waveform, int(source_rate), self.sample_rate
+                )
+            return waveform.contiguous()
+        except Exception as exc:
+            torchaudio_error = exc
+
+        try:
+            import librosa
+
+            waveform, _ = librosa.load(str(path), sr=self.sample_rate, mono=True)
+            return torch.from_numpy(np.asarray(waveform, dtype=np.float32))
+        except Exception as librosa_error:
+            raise RuntimeError(
+                f"Failed to decode Emilia audio {path}. "
+                f"torchaudio error: {torchaudio_error}; librosa error: {librosa_error}"
+            ) from librosa_error
+
+    def _segment(
+        self,
+        item: dict,
+        duration: float,
+        rng: random.Random,
+        offset_seconds: Optional[float] = None,
+    ) -> torch.Tensor:
+        waveform = self._decode(item)
+        length = int(round(duration * self.sample_rate))
+        max_offset = max(waveform.numel() - length, 0)
+        if offset_seconds is None:
+            offset = rng.randint(0, max_offset) if max_offset else 0
+        else:
+            offset = min(max(int(round(float(offset_seconds) * self.sample_rate)), 0), max_offset)
+        waveform = waveform[offset:offset + length]
+        if waveform.numel() < length:
+            waveform = F.pad(waveform, (0, length - waveform.numel()))
+        return waveform.to(torch.float32).contiguous()
+
+    @staticmethod
+    def _mix(target: torch.Tensor, interferer: torch.Tensor, snr_db: float):
+        eps = torch.finfo(torch.float32).eps
+        target_rms = target.square().mean().sqrt().clamp_min(eps)
+        interferer_rms = interferer.square().mean().sqrt().clamp_min(eps)
+        interferer_gain = target_rms / (
+            interferer_rms * math.pow(10.0, float(snr_db) / 20.0)
+        )
+        mixture = target + interferer * interferer_gain
+        peak = mixture.abs().max()
+        scale = min(0.99 / float(peak), 1.0) if float(peak) > 0.0 else 1.0
+        if scale < 1.0:
+            mixture = mixture * scale
+            target = target * scale
+        return mixture.contiguous(), target.contiguous()
+
+    def _record(self, utterance_id: str) -> dict:
+        try:
+            return self.by_id[str(utterance_id)]
+        except KeyError as exc:
+            raise KeyError(
+                f"Recipe utterance {utterance_id!r} is absent from {self.manifest_path}"
+            ) from exc
+
+    def _sample_other_speakers(
+        self, rng: random.Random, target_speaker: str, count: int
+    ) -> List[str]:
+        unique = len(self.speakers) - 1 >= count
+        selected = []
+        selected_set = set()
+        while len(selected) < count:
+            speaker = rng.choice(self.speakers)
+            if speaker == target_speaker or (unique and speaker in selected_set):
+                continue
+            selected.append(speaker)
+            selected_set.add(speaker)
+        return selected
+
+
+class EmiliaTSEDataset(_EmiliaBase):
+    """Single-mixture dataset for Stage-I Tar_Model training."""
+
+    def __init__(
+        self,
+        emilia_root: str,
+        manifest_path: str,
+        sample_rate: int = 8000,
+        duration: float = 4.0,
+        aux_duration: float = 3.0,
+        snr_db_min: float = -5.0,
+        snr_db_max: float = 5.0,
+        samples_per_epoch: int = 100000,
+        seed: int = 3407,
+        recipe_path: Optional[str] = None,
+    ) -> None:
+        super().__init__(
+            emilia_root, manifest_path, sample_rate, samples_per_epoch, seed, recipe_path
+        )
+        self.duration = float(duration)
+        self.aux_duration = float(aux_duration)
+        self.snr_db_min = float(snr_db_min)
+        self.snr_db_max = float(snr_db_max)
+        eligible = [spk for spk, items in self.by_speaker.items() if len(items) >= 2]
+        if len(eligible) != len(self.speakers):
+            self.speakers = sorted(eligible)
+        if len(self.speakers) < 2:
+            raise ValueError("Stage-I requires at least two speakers with two utterances each")
+
+    def __getitem__(self, index: int):
+        rng = self._rng(index)
+        recipe = self.recipes[index] if self.recipes is not None else None
+        if recipe is None:
+            target_speaker = rng.choice(self.speakers)
+            target, aux = rng.sample(self.by_speaker[target_speaker], 2)
+            interferer_speaker = self._sample_other_speakers(rng, target_speaker, 1)[0]
+            interferer = rng.choice(self.by_speaker[interferer_speaker])
+            snr_db = rng.uniform(self.snr_db_min, self.snr_db_max)
+            target_offset = aux_offset = interferer_offset = None
+            sample_id = f"train_stage1_{self.epoch:04d}_{index:08d}"
+        else:
+            target = self._record(recipe["target_id"])
+            aux = self._record(recipe["aux_id"])
+            interferer = self._record(recipe["interferer_id"])
+            snr_db = float(recipe["snr_db"])
+            target_offset = recipe["target_offset"]
+            aux_offset = recipe["aux_offset"]
+            interferer_offset = recipe["interferer_offset"]
+            sample_id = str(recipe["id"])
+
+        target_wav = self._segment(target, self.duration, rng, target_offset)
+        interferer_wav = self._segment(interferer, self.duration, rng, interferer_offset)
+        aux_wav = self._segment(aux, self.aux_duration, rng, aux_offset)
+        mixture, target_wav = self._mix(target_wav, interferer_wav, snr_db)
+        source_len = torch.tensor([target_wav.numel()], dtype=torch.long)
+        info = {
+            "id": sample_id,
+            "target_id": str(target["id"]),
+            "target_speaker": str(target["speaker"]),
+            "aux_id": str(aux["id"]),
+            "interferer_id": str(interferer["id"]),
+            "interferer_speaker": str(interferer["speaker"]),
+            "snr_db": float(snr_db),
+        }
+        return mixture, target_wav, aux_wav, source_len, info
+
+
+class EmiliaTSEGroupDataset(_EmiliaBase):
+    """Ordered same-target sequences for EvoTSE Stage-II training."""
+
+    def __init__(
+        self,
+        emilia_root: str,
+        manifest_path: str,
+        n: int = 8,
+        sample_rate: int = 8000,
+        duration: float = 1.8,
+        snr_db_min: float = -5.0,
+        snr_db_max: float = 5.0,
+        samples_per_epoch: int = 10000,
+        seed: int = 3407,
+        recipe_path: Optional[str] = None,
+    ) -> None:
+        super().__init__(
+            emilia_root, manifest_path, sample_rate, samples_per_epoch, seed, recipe_path
+        )
+        self.n = int(n)
+        self.duration = float(duration)
+        self.snr_db_min = float(snr_db_min)
+        self.snr_db_max = float(snr_db_max)
+        self.speakers = sorted(
+            speaker for speaker, items in self.by_speaker.items() if len(items) >= self.n + 1
+        )
+        if len(self.speakers) < 2:
+            raise ValueError(f"Stage-II requires two speakers with at least {self.n + 1} utterances")
+        if self.recipes is not None:
+            for recipe in self.recipes:
+                if len(recipe.get("steps", [])) != self.n:
+                    raise ValueError(
+                        f"Recipe {recipe.get('id')} has {len(recipe.get('steps', []))} steps, expected {self.n}"
+                    )
+
+    def __getitem__(self, index: int):
+        rng = self._rng(index)
+        recipe = self.recipes[index] if self.recipes is not None else None
+        if recipe is None:
+            target_speaker = rng.choice(self.speakers)
+            items = self.by_speaker[target_speaker]
+            start = rng.randrange(0, len(items) - self.n + 1)
+            targets = items[start:start + self.n]
+            target_ids = {item["id"] for item in targets}
+            aux = rng.choice([item for item in items if item["id"] not in target_ids])
+            interferer_speakers = self._sample_other_speakers(
+                rng, target_speaker, self.n
+            )
+            steps = []
+            for target, interferer_speaker in zip(targets, interferer_speakers):
+                steps.append({
+                    "target": target,
+                    "interferer": rng.choice(self.by_speaker[interferer_speaker]),
+                    "target_offset": None,
+                    "interferer_offset": None,
+                    "snr_db": rng.uniform(self.snr_db_min, self.snr_db_max),
+                })
+            aux_offset = None
+            sample_id = f"train_stage2_{self.epoch:04d}_{index:08d}"
+        else:
+            target_speaker = str(recipe["speaker"])
+            aux = self._record(recipe["aux_id"])
+            aux_offset = recipe["aux_offset"]
+            sample_id = str(recipe["id"])
+            steps = [{
+                "target": self._record(step["target_id"]),
+                "interferer": self._record(step["interferer_id"]),
+                "target_offset": step["target_offset"],
+                "interferer_offset": step["interferer_offset"],
+                "snr_db": float(step["snr_db"]),
+            } for step in recipe["steps"]]
+
+        aux_wav = self._segment(aux, self.duration, rng, aux_offset)
+        mixtures = []
+        targets_wav = []
+        target_ids = []
+        interferer_ids = []
+        snrs = []
+        for step in steps:
+            target_wav = self._segment(
+                step["target"], self.duration, rng, step["target_offset"]
+            )
+            interferer_wav = self._segment(
+                step["interferer"], self.duration, rng, step["interferer_offset"]
+            )
+            mixture, target_wav = self._mix(target_wav, interferer_wav, step["snr_db"])
+            mixtures.append(mixture)
+            targets_wav.append(target_wav)
+            target_ids.append(str(step["target"]["id"]))
+            interferer_ids.append(str(step["interferer"]["id"]))
+            snrs.append(float(step["snr_db"]))
+
+        mixture = torch.stack(mixtures)
+        target = torch.stack(targets_wav)
+        source_len = torch.full((self.n,), target.shape[-1], dtype=torch.long)
+        info = {
+            "id": sample_id,
+            "spk_id": target_speaker,
+            "aux_id": str(aux["id"]),
+            "target_ids": target_ids,
+            "interferer_ids": interferer_ids,
+            "snr_db": snrs,
+        }
+        return mixture, target, aux_wav, source_len, info

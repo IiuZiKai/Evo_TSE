@@ -53,6 +53,14 @@ class Trainer(object):
             self.hop_length = config['STFT'].get('hop_length', 64)
         else:      
             self.hop_length = 64
+
+    def _set_data_epoch(self, epoch):
+        sampler = getattr(self.tr_loader, 'sampler', None)
+        if hasattr(sampler, 'set_epoch'):
+            sampler.set_epoch(epoch)
+        dataset = getattr(self.tr_loader, 'dataset', None)
+        if hasattr(dataset, 'set_epoch'):
+            dataset.set_epoch(epoch)
         
     def _run_train_epoch(self, epoch):
 
@@ -125,6 +133,8 @@ class Trainer(object):
 
         start = time.time()
         total_loss = 0
+        total_sisnr = 0
+        total_sisnri = 0
         data_loader = self.cv_loader
 
         for i, (data) in enumerate(data_loader):
@@ -155,8 +165,11 @@ class Trainer(object):
             
             min_len = min(estimate_source.shape[1], source.shape[1])
             loss = batchMean_sisnrLoss(estimate_source[:,:min_len], source[:,:min_len])
+            mixture_loss = batchMean_sisnrLoss(mixture[:,:min_len], source[:,:min_len])
             
             total_loss += loss.item()
+            total_sisnr += -loss.item()
+            total_sisnri += mixture_loss.item() - loss.item()
 
             if i % self.print_freq == 0:
                 self.logger.info('Epoch {0:3d} | Iter {1:5d} | Average Valid Loss {2:3.3f} | '
@@ -164,9 +177,23 @@ class Trainer(object):
                         epoch + 1, i + 1, total_loss / (i + 1),
                         loss.item(), 1000 * (time.time() - start) / (i + 1)))
         
+        stats = torch.tensor(
+            [total_loss, total_sisnr, total_sisnri, i + 1],
+            dtype=torch.float64,
+            device=mixture.device,
+        )
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.SUM)
+        total_loss, total_sisnr, total_sisnri, sample_count = stats.tolist()
         torch.cuda.empty_cache()
 
-        return total_loss / (i + 1)
+        if self.rank == 0:
+            self.logger.info(
+                'Valid metrics | SI-SNR %.3f dB | SI-SNRi %.3f dB',
+                total_sisnr / sample_count, total_sisnri / sample_count
+            )
+
+        return total_loss / sample_count
     
     def train(self):
 
@@ -174,6 +201,7 @@ class Trainer(object):
         for epoch in range(self.start_epoch, self.epochs):
          
             self.samples_save_count = 0
+            self._set_data_epoch(epoch)
 
             optim_state = self.optimizer.state_dict()
             self.logger.info('epoch start Learning rate: {lr:.6f}'.format(lr=optim_state['param_groups'][0]['lr']))

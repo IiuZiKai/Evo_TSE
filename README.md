@@ -96,3 +96,45 @@ This script iterates through multiple emotional conditions and computes metrics 
 
 
 For more details on the model architecture and training procedure, please refer to the paper in the `docs/` directory and the code in the `src/` directory.
+
+## 3. Training on Emilia-ZH
+
+Emilia clean utterances are mixed online for training. Validation and test use fixed
+recipes, so no mixed-audio corpus needs to be stored.
+
+```bash
+cd src
+python data_process/prepare_emilia.py \
+  --root /inspire/dataset/emilia/fc71e07 \
+  --language ZH \
+  --output data/emilia/zh \
+  --min-dnsmos 3.0 \
+  --min-duration 4.0 \
+  --max-duration 30.0 \
+  --min-utterances 9 \
+  --seed 3407 \
+  --stage2-N 8
+```
+
+Speakers, rather than utterances, are split across train/valid/test. Each evaluation
+split receives approximately 2.5% of eligible speakers, with adaptive bounds that
+preserve at least 80% for training.
+
+Train Stage-I from scratch, then initialize Stage-II from its best checkpoint:
+
+```bash
+bash train_normal.sh config/USEF-TFGridNet/USEF-TFGridNet-emilia-zh.yaml 0,1,2,3 12345
+bash train_evo.sh config/EvoTSE/EvoTSE-emilia-zh.yaml 0,1,2,3 12346
+```
+
+Evaluate either checkpoint on the deterministic test recipes:
+
+```bash
+python evaluate_emilia.py \
+  --config config/USEF-TFGridNet/USEF-TFGridNet-emilia-zh.yaml \
+  --checkpoint chkpt/USEF-TFGridNet/emilia-zh/temp_best.pth.tar
+
+python evaluate_emilia.py \
+  --config config/EvoTSE/EvoTSE-emilia-zh.yaml \
+  --checkpoint chkpt/EvoTSE/emilia-zh/temp_best.pth.tar
+```
