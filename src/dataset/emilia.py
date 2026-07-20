@@ -15,6 +15,10 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset
 
 
+class RecoverableAudioError(RuntimeError):
+    """An individual utterance or crop is unusable but another sample may work."""
+
+
 def _read_jsonl(path: Path) -> List[dict]:
     rows = []
     with path.open("r", encoding="utf-8") as handle:
@@ -37,6 +41,8 @@ class _EmiliaBase(Dataset):
         samples_per_epoch: int,
         seed: int = 3407,
         recipe_path: Optional[str] = None,
+        max_audio_retries: int = 5,
+        min_segment_rms: float = 1e-5,
     ) -> None:
         self.root = Path(emilia_root)
         self.manifest_path = Path(manifest_path)
@@ -44,6 +50,8 @@ class _EmiliaBase(Dataset):
         self.samples_per_epoch = int(samples_per_epoch)
         self.seed = int(seed)
         self.epoch = 0
+        self.max_audio_retries = max(int(max_audio_retries), 0)
+        self.min_segment_rms = max(float(min_segment_rms), 0.0)
 
         self.records = _read_jsonl(self.manifest_path)
         self.by_id = {str(item["id"]): item for item in self.records}
@@ -88,7 +96,12 @@ class _EmiliaBase(Dataset):
                 waveform = torchaudio.functional.resample(
                     waveform, int(source_rate), self.sample_rate
                 )
-            return waveform.contiguous()
+            waveform = waveform.contiguous()
+            if waveform.numel() == 0 or not bool(torch.isfinite(waveform).all()):
+                raise RecoverableAudioError(
+                    f"Decoded audio is empty or non-finite: {path}"
+                )
+            return waveform
         except Exception as exc:
             torchaudio_error = exc
 
@@ -96,9 +109,14 @@ class _EmiliaBase(Dataset):
             import librosa
 
             waveform, _ = librosa.load(str(path), sr=self.sample_rate, mono=True)
-            return torch.from_numpy(np.asarray(waveform, dtype=np.float32))
+            waveform = torch.from_numpy(np.asarray(waveform, dtype=np.float32))
+            if waveform.numel() == 0 or not bool(torch.isfinite(waveform).all()):
+                raise RecoverableAudioError(
+                    f"Decoded audio is empty or non-finite: {path}"
+                )
+            return waveform
         except Exception as librosa_error:
-            raise RuntimeError(
+            raise RecoverableAudioError(
                 f"Failed to decode Emilia audio {path}. "
                 f"torchaudio error: {torchaudio_error}; librosa error: {librosa_error}"
             ) from librosa_error
@@ -117,10 +135,55 @@ class _EmiliaBase(Dataset):
             offset = rng.randint(0, max_offset) if max_offset else 0
         else:
             offset = min(max(int(round(float(offset_seconds) * self.sample_rate)), 0), max_offset)
-        waveform = waveform[offset:offset + length]
-        if waveform.numel() < length:
-            waveform = F.pad(waveform, (0, length - waveform.numel()))
-        return waveform.to(torch.float32).contiguous()
+        segment = waveform[offset:offset + length]
+        if segment.numel() < length:
+            segment = F.pad(segment, (0, length - segment.numel()))
+
+        def segment_rms(value: torch.Tensor) -> float:
+            return float(value.square().mean().sqrt()) if value.numel() else 0.0
+
+        rms = segment_rms(segment)
+        if rms < self.min_segment_rms and max_offset > 0:
+            # A metadata-clean utterance can still contain a silent crop. Search a
+            # small deterministic grid within the same utterance before rejecting it.
+            candidate_offsets = {
+                int(round(max_offset * step / 15.0)) for step in range(16)
+            }
+            candidate_offsets.add(offset)
+            best_segment = segment
+            best_rms = rms
+            for candidate_offset in sorted(candidate_offsets):
+                candidate = waveform[candidate_offset:candidate_offset + length]
+                if candidate.numel() < length:
+                    candidate = F.pad(candidate, (0, length - candidate.numel()))
+                candidate_rms = segment_rms(candidate)
+                if candidate_rms > best_rms:
+                    best_segment = candidate
+                    best_rms = candidate_rms
+            segment, rms = best_segment, best_rms
+
+        if not bool(torch.isfinite(segment).all()) or rms < self.min_segment_rms:
+            raise RecoverableAudioError(
+                f"No usable non-silent {duration:.3f}s segment in {self._path(item)} "
+                f"(best RMS={rms:.3e}, required={self.min_segment_rms:.3e})"
+            )
+        return segment.to(torch.float32).contiguous()
+
+    def _get_with_retries(self, index: int, builder):
+        attempts = 1 if self.recipes is not None else self.max_audio_retries + 1
+        failures = []
+        for attempt in range(attempts):
+            retry_index = int(index) + attempt * 10_000_019
+            try:
+                return builder(index, self._rng(retry_index))
+            except RecoverableAudioError as exc:
+                failures.append(str(exc))
+        details = " | ".join(failures)
+        mode = "fixed recipe" if self.recipes is not None else "training sample"
+        raise RuntimeError(
+            f"Unable to build Emilia {mode} index={index} after {attempts} "
+            f"attempt(s): {details}"
+        )
 
     @staticmethod
     def _mix(target: torch.Tensor, interferer: torch.Tensor, snr_db: float):
@@ -176,9 +239,12 @@ class EmiliaTSEDataset(_EmiliaBase):
         samples_per_epoch: int = 100000,
         seed: int = 3407,
         recipe_path: Optional[str] = None,
+        max_audio_retries: int = 5,
+        min_segment_rms: float = 1e-5,
     ) -> None:
         super().__init__(
-            emilia_root, manifest_path, sample_rate, samples_per_epoch, seed, recipe_path
+            emilia_root, manifest_path, sample_rate, samples_per_epoch, seed,
+            recipe_path, max_audio_retries, min_segment_rms,
         )
         self.duration = float(duration)
         self.aux_duration = float(aux_duration)
@@ -191,7 +257,9 @@ class EmiliaTSEDataset(_EmiliaBase):
             raise ValueError("Stage-I requires at least two speakers with two utterances each")
 
     def __getitem__(self, index: int):
-        rng = self._rng(index)
+        return self._get_with_retries(index, self._getitem_once)
+
+    def _getitem_once(self, index: int, rng: random.Random):
         recipe = self.recipes[index] if self.recipes is not None else None
         if recipe is None:
             target_speaker = rng.choice(self.speakers)
@@ -243,9 +311,12 @@ class EmiliaTSEGroupDataset(_EmiliaBase):
         samples_per_epoch: int = 10000,
         seed: int = 3407,
         recipe_path: Optional[str] = None,
+        max_audio_retries: int = 5,
+        min_segment_rms: float = 1e-5,
     ) -> None:
         super().__init__(
-            emilia_root, manifest_path, sample_rate, samples_per_epoch, seed, recipe_path
+            emilia_root, manifest_path, sample_rate, samples_per_epoch, seed,
+            recipe_path, max_audio_retries, min_segment_rms,
         )
         self.n = int(n)
         self.duration = float(duration)
@@ -264,7 +335,9 @@ class EmiliaTSEGroupDataset(_EmiliaBase):
                     )
 
     def __getitem__(self, index: int):
-        rng = self._rng(index)
+        return self._get_with_retries(index, self._getitem_once)
+
+    def _getitem_once(self, index: int, rng: random.Random):
         recipe = self.recipes[index] if self.recipes is not None else None
         if recipe is None:
             target_speaker = rng.choice(self.speakers)

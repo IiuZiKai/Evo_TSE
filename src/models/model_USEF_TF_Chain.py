@@ -241,7 +241,12 @@ class SequentialTar_Model(nn.Module):
             raise FileNotFoundError(f"Checkpoint file not found: {ckpt_path}")
         
         print(f'Loading Tar_Model checkpoint from {ckpt_path}')
-        checkpoint = torch.load(ckpt_path, map_location='cpu')
+        try:
+            checkpoint = torch.load(
+                ckpt_path, map_location='cpu', weights_only=False
+            )
+        except TypeError:
+            checkpoint = torch.load(ckpt_path, map_location='cpu')
     
         if 'model_state_dict' in checkpoint:
             state_dict = checkpoint['model_state_dict']

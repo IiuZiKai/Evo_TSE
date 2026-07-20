@@ -117,8 +117,30 @@ python data_process/prepare_emilia.py \
   --max-duration 30.0 \
   --min-utterances 9 \
   --seed 3407 \
-  --stage2-N 8
+  --stage2-N 8 \
+  --path-workers 16 \
+  --path-batch-size 4096
 ```
+
+Path existence checks run in ordered batches: filesystem calls are parallel, while
+records and rejection counters are consumed in the original JSONL order. This does
+not change manifests or recipes produced from the same input and seed.
+
+Optionally copy the manifest-referenced MP3 files to node-local storage before
+training (replace `de` with the prepared language directory as needed):
+
+```bash
+python data_process/cache_emilia_audio.py \
+  --manifest-dir data/emilia/de \
+  --source-root /inspire/dataset/emilia/fc71e07 \
+  --cache-root /tmp/emilia-cache \
+  --workers 16
+```
+
+The copy is byte-for-byte and resumable. Only after `.complete.json` appears, set
+`emilia_root: /tmp/emilia-cache` in the training config. `/tmp` is node-local and
+may be cleared after a reboot or job cleanup; an incomplete cache must not replace
+the `/inspire` root.
 
 Speakers, rather than utterances, are split across train/valid/test. Each evaluation
 split receives approximately 2.5% of eligible speakers, with adaptive bounds that
@@ -130,6 +152,34 @@ Train Stage-I from scratch, then initialize Stage-II from its best checkpoint:
 bash train_normal.sh config/USEF-TFGridNet/USEF-TFGridNet-emilia-zh.yaml 0,1,2,3 12345
 bash train_evo.sh config/EvoTSE/EvoTSE-emilia-zh.yaml 0,1,2,3 12346
 ```
+
+The Emilia configs use `continue_from: auto`. A repeated launch resumes from the
+highest readable `epochN.pth.tar` in the experiment checkpoint directory and falls
+back if the newest file is incomplete. Checkpoints are written atomically. Set
+`continue_from: ''` to intentionally start a new run. Checkpoints include the model,
+optimizer, scheduler, best validation loss, training steps, and Python/NumPy/PyTorch/CUDA
+random states. Early stopping is enabled after at least 10 completed epochs and
+stops after 8 consecutive validation epochs without a strict loss improvement.
+Its counter is also restored from checkpoints; 200 epochs remains the hard limit.
+
+For Stage-II, `warm_up_step` and `total_steps` are derived from the actual loader,
+GPU count, accumulation setting, and epoch count. Training samples with a broken
+decode or unusably silent crop are retried deterministically according to
+`max_audio_retries`; fixed evaluation recipes fail with the exact audio path.
+
+To use DE instead of ZH, prepare into `data/emilia/de` and change `language`,
+`manifest_dir`, `name`, `tensorboard_dir`, and the Stage-II `load_tar_model_from`
+path consistently. This keeps DE and ZH manifests/checkpoints separate without
+duplicating the full model configuration.
+
+TensorBoard scalars are written below `runs/`:
+
+```bash
+tensorboard --logdir runs --bind_all --port 6006
+```
+
+The dashboards include batch/epoch training loss, validation loss, SI-SNR, SI-SNRi,
+learning rate, data wait time, step time, samples/second, and the early-stop counter.
 
 Evaluate either checkpoint on the deterministic test recipes:
 

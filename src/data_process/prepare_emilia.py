@@ -8,8 +8,9 @@ import json
 import random
 import re
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, Iterable, List, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence
 
 from tqdm.auto import tqdm
 
@@ -33,7 +34,9 @@ def _write_jsonl(
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def _resolve_audio(root: Path, language_dir: Path, jsonl_path: Path, wav: str) -> Path:
+def _resolve_audio(
+    root: Path, language_dir: Path, jsonl_path: Path, wav: str
+) -> Optional[Path]:
     raw = Path(wav)
     candidates = [raw] if raw.is_absolute() else [
         jsonl_path.parent / raw,
@@ -43,7 +46,7 @@ def _resolve_audio(root: Path, language_dir: Path, jsonl_path: Path, wav: str) -
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
-    return candidates[0].resolve()
+    return None
 
 
 def _portable_path(path: Path, root: Path) -> str:
@@ -61,15 +64,21 @@ def scan_emilia(
     max_duration: float,
     min_utterances: int,
     show_progress: bool = True,
+    progress_update_interval: int = 1000,
+    path_workers: int = 16,
+    path_batch_size: int = 4096,
 ) -> tuple[List[dict], dict]:
-    print("进入scan")
+    if path_workers < 1:
+        raise ValueError("path_workers must be at least 1")
+    if path_batch_size < 1:
+        raise ValueError("path_batch_size must be at least 1")
     language_dir = root / language
-    print(language_dir)
     if not language_dir.is_dir():
         raise FileNotFoundError(f"Emilia language directory does not exist: {language_dir}")
 
     jsonl_paths = sorted(language_dir.glob("*.jsonl"))
-    print(jsonl_paths)
+    if not jsonl_paths:
+        jsonl_paths = sorted(language_dir.rglob("*.jsonl"))
     if not jsonl_paths:
         raise FileNotFoundError(f"No jsonl files found below: {language_dir}")
 
@@ -89,54 +98,88 @@ def scan_emilia(
         dynamic_ncols=True,
         disable=not show_progress,
     )
-    for jsonl_path in file_progress:
-        file_progress.set_postfix_str(jsonl_path.name, refresh=False)
-        with jsonl_path.open("r", encoding="utf-8") as handle:
-            for line_number, line in enumerate(handle, 1):
-                utterance_progress.update(1)
-                try:
-                    item = json.loads(line)
-                    utterance_id = str(item["id"])
-                    speaker = str(item["speaker"])
-                    duration = float(item["duration"])
-                    dnsmos = float(item.get("dnsmos", 0.0))
-                    wav = str(item["wav"])
-                except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-                    rejected["invalid_json_or_fields"] += 1
-                    continue
 
-                if utterance_id in seen_ids:
-                    rejected["duplicate_id"] += 1
-                    continue
-                if duration < min_duration:
-                    rejected["too_short"] += 1
-                    continue
-                if duration > max_duration:
-                    rejected["too_long"] += 1
-                    continue
-                if dnsmos < min_dnsmos:
-                    rejected["low_dnsmos"] += 1
-                    continue
+    def refresh_scan_counts(force: bool = False) -> None:
+        if not show_progress:
+            return
+        if force or utterance_progress.n % max(progress_update_interval, 1) == 0:
+            utterance_progress.set_postfix(
+                accepted=len(accepted),
+                rejected=sum(rejected.values()),
+                refresh=force,
+            )
 
-                audio_path = _resolve_audio(root, language_dir, jsonl_path, wav)
-                if not audio_path.is_file():
-                    rejected["missing_audio"] += 1
-                    continue
+    def consume_batch(executor, batch: List[dict]) -> None:
+        if not batch:
+            return
 
+        def resolve(item: dict) -> Optional[Path]:
+            return _resolve_audio(
+                root, language_dir, item["jsonl_path"], item["wav"]
+            )
+
+        paths = map(resolve, batch) if executor is None else executor.map(resolve, batch)
+        for item, audio_path in zip(batch, paths):
+            utterance_id = item["id"]
+            if utterance_id in seen_ids:
+                rejected["duplicate_id"] += 1
+            elif item["duration"] < min_duration:
+                rejected["too_short"] += 1
+            elif item["duration"] > max_duration:
+                rejected["too_long"] += 1
+            elif item["dnsmos"] < min_dnsmos:
+                rejected["low_dnsmos"] += 1
+            elif audio_path is None:
+                rejected["missing_audio"] += 1
+            else:
                 order_match = ORDER_RE.search(utterance_id)
                 accepted.append({
                     "id": utterance_id,
                     "wav": _portable_path(audio_path, root),
-                    "speaker": speaker,
-                    "language": str(item.get("language", language)).lower(),
-                    "duration": duration,
-                    "dnsmos": dnsmos,
+                    "speaker": item["speaker"],
+                    "language": item["language"],
+                    "duration": item["duration"],
+                    "dnsmos": item["dnsmos"],
                     "order": int(order_match.group(1)) if order_match else -1,
                 })
                 seen_ids.add(utterance_id)
-        utterance_progress.set_postfix(
-            accepted=len(accepted), rejected=sum(rejected.values()), refresh=False
-        )
+        refresh_scan_counts(force=True)
+
+    executor = (
+        ThreadPoolExecutor(max_workers=path_workers) if path_workers > 1 else None
+    )
+    try:
+        for jsonl_path in file_progress:
+            file_progress.set_postfix_str(jsonl_path.name, refresh=False)
+            pending: List[dict] = []
+            with jsonl_path.open("r", encoding="utf-8") as handle:
+                for line_number, line in enumerate(handle, 1):
+                    utterance_progress.update(1)
+                    try:
+                        item = json.loads(line)
+                        pending.append({
+                            "id": str(item["id"]),
+                            "wav": str(item["wav"]),
+                            "speaker": str(item["speaker"]),
+                            "language": str(item.get("language", language)).lower(),
+                            "duration": float(item["duration"]),
+                            "dnsmos": float(item.get("dnsmos", 0.0)),
+                            "jsonl_path": jsonl_path,
+                        })
+                    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                        rejected["invalid_json_or_fields"] += 1
+                        refresh_scan_counts()
+                        continue
+
+                    if len(pending) >= path_batch_size:
+                        consume_batch(executor, pending)
+                        pending.clear()
+
+            consume_batch(executor, pending)
+            refresh_scan_counts(force=True)
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
     file_progress.close()
     utterance_progress.close()
 
@@ -306,6 +349,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stage2-valid-recipes", type=int, default=200)
     parser.add_argument("--stage2-test-recipes", type=int, default=200)
     parser.add_argument("--no-progress", action="store_true", help="Disable tqdm progress bars")
+    parser.add_argument(
+        "--progress-update-interval",
+        type=int,
+        default=1000,
+        help="Refresh accepted/rejected counts every N utterances",
+    )
+    parser.add_argument("--path-workers", type=int, default=16)
+    parser.add_argument("--path-batch-size", type=int, default=4096)
     return parser.parse_args()
 
 
@@ -323,6 +374,9 @@ def main() -> None:
         max_duration=args.max_duration,
         min_utterances=args.min_utterances,
         show_progress=not args.no_progress,
+        progress_update_interval=args.progress_update_interval,
+        path_workers=args.path_workers,
+        path_batch_size=args.path_batch_size,
     )
     split = split_speakers(records, args.seed, show_progress=not args.no_progress)
     summary = {"scan": scan_stats, "splits": {}}

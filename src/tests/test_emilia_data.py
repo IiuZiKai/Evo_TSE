@@ -42,7 +42,8 @@ class PrepareEmiliaTest(unittest.TestCase):
             language_dir = root / "ZH"
             audio_dir = language_dir / "ZH_B00000" / "ZH_B00000_S00000" / "mp3"
             audio_dir.mkdir(parents=True)
-            manifest = language_dir / "ZH_B00000.jsonl"
+            manifest = language_dir / "manifests" / "ZH_B00000.jsonl"
+            manifest.parent.mkdir()
             with manifest.open("w", encoding="utf-8") as handle:
                 for index in range(9):
                     audio = audio_dir / f"ZH_B00000_S00000_W{index:06d}.mp3"
@@ -61,6 +62,59 @@ class PrepareEmiliaTest(unittest.TestCase):
             self.assertEqual(len(rows), 9)
             self.assertEqual(stats["eligible_speakers"], 1)
             self.assertTrue(rows[0]["wav"].startswith("ZH/"))
+
+    def test_parallel_scan_matches_serial_with_rejections(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            language_dir = root / "ZH"
+            manifest = language_dir / "nested" / "records.jsonl"
+            audio = language_dir / "audio" / "accepted.mp3"
+            audio.parent.mkdir(parents=True)
+            manifest.parent.mkdir(parents=True)
+            audio.write_bytes(b"mp3")
+            rows = [
+                {
+                    "id": "ZH_S00000_W000000", "wav": "audio/accepted.mp3",
+                    "speaker": "ZH_S00000", "duration": 5.0, "dnsmos": 4.0,
+                },
+                {
+                    "id": "ZH_S00000_W000000", "wav": "audio/missing.mp3",
+                    "speaker": "ZH_S00000", "duration": 1.0, "dnsmos": 1.0,
+                },
+                {
+                    "id": "ZH_S00000_W000001", "wav": "audio/missing.mp3",
+                    "speaker": "ZH_S00000", "duration": 5.0, "dnsmos": 4.0,
+                },
+                {
+                    "id": "ZH_S00000_W000002", "wav": "audio/missing.mp3",
+                    "speaker": "ZH_S00000", "duration": 1.0, "dnsmos": 4.0,
+                },
+                {
+                    "id": "ZH_S00000_W000003", "wav": "audio/missing.mp3",
+                    "speaker": "ZH_S00000", "duration": 5.0, "dnsmos": 1.0,
+                },
+            ]
+            with manifest.open("w", encoding="utf-8") as handle:
+                for row in rows:
+                    handle.write(json.dumps(row) + "\n")
+                handle.write("not-json\n")
+
+            options = (root, "ZH", 3.0, 4.0, 30.0, 1)
+            serial = scan_emilia(
+                *options, show_progress=False, path_workers=1, path_batch_size=2
+            )
+            parallel = scan_emilia(
+                *options, show_progress=False, path_workers=4, path_batch_size=3
+            )
+            self.assertEqual(serial, parallel)
+            self.assertEqual(parallel[1]["rejected"], {
+                "duplicate_id": 1,
+                "invalid_json_or_fields": 1,
+                "low_dnsmos": 1,
+                "missing_audio": 1,
+                "speaker_below_min_utterances": 0,
+                "too_short": 1,
+            })
 
     def test_split_is_deterministic_and_speaker_disjoint(self):
         rows = _records()

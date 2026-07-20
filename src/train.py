@@ -7,8 +7,10 @@ import logging
 import argparse
 import time
 import random
+import re
 import shutil
 import inspect
+import math
 
 from hyperpyyaml import load_hyperpyyaml
 from torch.utils.data.distributed import DistributedSampler
@@ -30,6 +32,33 @@ torch.backends.cudnn.deterministic = True
 torch.backends.cudnn.benchmark = False
 
 torch.cuda.manual_seed_all(SEED)
+
+
+def _epoch_checkpoints(chkpt_dir):
+    candidates = []
+    for name in os.listdir(chkpt_dir) if os.path.isdir(chkpt_dir) else []:
+        match = re.fullmatch(r'epoch(\d+)\.pth\.tar', name)
+        if match:
+            candidates.append((int(match.group(1)), os.path.join(chkpt_dir, name)))
+    return [path for _, path in sorted(candidates, reverse=True)]
+
+
+def _load_checkpoint(path):
+    try:
+        return torch.load(path, map_location='cpu', weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location='cpu')
+
+
+def _load_training_checkpoint(path):
+    checkpoint = _load_checkpoint(path)
+    if not isinstance(checkpoint, dict):
+        raise ValueError(f'Checkpoint is not a dictionary: {path}')
+    required = {'epoch', 'model_state_dict', 'optimizer_state'}
+    missing = sorted(required.difference(checkpoint))
+    if missing:
+        raise KeyError(f'Checkpoint {path} is missing required keys: {missing}')
+    return checkpoint
 
 
 def main(config, args):
@@ -81,6 +110,8 @@ def main(config, args):
             'seed': config.get('seed', SEED),
             'snr_db_min': config.get('snr_db', [-5.0, 5.0])[0],
             'snr_db_max': config.get('snr_db', [-5.0, 5.0])[1],
+            'max_audio_retries': config.get('max_audio_retries', 5),
+            'min_segment_rms': config.get('min_segment_rms', 1e-5),
         }
         if dataset_type == 'emilia':
             logger.info("Using online Emilia Stage-I mixtures")
@@ -166,14 +197,24 @@ def main(config, args):
             fs = config['sample_rate']
         )
     
+    num_workers = int(config['num_workers'])
+    loader_options = {
+        'num_workers': num_workers,
+        'pin_memory': True,
+    }
+    if num_workers > 0:
+        prefetch_factor = int(config.get('prefetch_factor', 4))
+        if prefetch_factor < 1:
+            raise ValueError('prefetch_factor must be at least 1')
+        loader_options['prefetch_factor'] = prefetch_factor
+
     train_sampler = DistributedSampler(trainset)
     trainloader = DataLoader(
             dataset=trainset, 
             batch_size=config['batch_size'],
             # shuffle=True,
             sampler=train_sampler,
-            num_workers=config['num_workers'],
-            pin_memory=True,
+            **loader_options,
             # sampler=None,
     )
     
@@ -183,8 +224,7 @@ def main(config, args):
             batch_size=config['valid_batch_size'],
             shuffle=False,
             sampler=val_sampler,
-            num_workers=config['num_workers'],
-            pin_memory=True,
+            **loader_options,
             # sampler=None,
     )
     
@@ -208,6 +248,20 @@ def main(config, args):
     
     continue_from = config.get('continue_from', None)
     load_tar_model_from = config.get('load_tar_model_from', None)
+    resume_state = {}
+    if isinstance(continue_from, str) and continue_from.lower() == 'auto':
+        continue_from = None
+        for candidate in _epoch_checkpoints(chkpt_dir):
+            try:
+                resume_state = _load_training_checkpoint(candidate)
+                continue_from = candidate
+                break
+            except Exception as exc:
+                logger.warning('Ignoring unreadable checkpoint %s: %s', candidate, exc)
+        if continue_from:
+            logger.info(f'Auto-resume selected {continue_from}')
+        else:
+            logger.info(f'Auto-resume found no epoch checkpoint in {chkpt_dir}; starting fresh')
 
 
     # If both continue_from and load_tar_model_from are specified, continue_from takes precedence.
@@ -226,9 +280,10 @@ def main(config, args):
     # model = torch.nn.DataParallel(model)
 
     if continue_from:
-        print('Loading checkpoint model %s' % continue_from)
-        # import pdb;pdb.set_trace()
-        ckpt = torch.load(continue_from)
+        logger.info('Loading checkpoint model %s', continue_from)
+        if not resume_state:
+            resume_state = _load_training_checkpoint(continue_from)
+        ckpt = resume_state
         start_epoch = ckpt['epoch']
         state_dict = ckpt['model_state_dict']
         new_state_dict = {}
@@ -237,11 +292,6 @@ def main(config, args):
             new_state_dict[new_key] = value
             
         model.load_state_dict(new_state_dict)
-        
-        optimizer.load_state_dict(ckpt['optimizer_state'])
-        # import pdb;pdb.set_trace()
-        torch.set_rng_state((ckpt['trandom_state']))
-        np.random.set_state((ckpt['nrandom_state']))
     else:
         start_epoch = 0
     model = DistributedDataParallel(model, device_ids=[local_rank], output_device=local_rank, find_unused_parameters=True)
@@ -270,8 +320,34 @@ def main(config, args):
         print(f"initial_lr:{initial_lr}")
         target_lr = config['sch_conf']['target_lr']   # 例如 1e-3
 
-        warmup_steps = config['sch_conf']['warm_up_step']
-        total_steps = config['sch_conf']['total_steps']
+        configured_warmup_steps = config['sch_conf']['warm_up_step']
+        configured_total_steps = config['sch_conf']['total_steps']
+        updates_per_epoch = math.ceil(
+            len(trainloader) / max(int(config['accumulation_steps']), 1)
+        )
+        if isinstance(configured_total_steps, str) and configured_total_steps.lower() == 'auto':
+            total_steps = updates_per_epoch * int(config['epochs'])
+        else:
+            total_steps = int(configured_total_steps)
+        if (
+            isinstance(configured_warmup_steps, str)
+            and configured_warmup_steps.lower() == 'auto'
+        ):
+            warmup_ratio = float(config['sch_conf'].get('warm_up_ratio', 0.05))
+            if not 0.0 <= warmup_ratio < 1.0:
+                raise ValueError('LambdaLR warm_up_ratio must be in [0, 1)')
+            warmup_steps = int(round(total_steps * warmup_ratio))
+        else:
+            warmup_steps = int(configured_warmup_steps)
+        if total_steps <= warmup_steps:
+            raise ValueError(
+                f'LambdaLR total_steps ({total_steps}) must be greater than '
+                f'warm_up_step ({warmup_steps})'
+            )
+        logger.info(
+            'LambdaLR updates_per_epoch=%d, warmup_steps=%d, total_steps=%d',
+            updates_per_epoch, warmup_steps, total_steps,
+        )
 
         def lr_lambda(step):
             if step < warmup_steps:
@@ -310,6 +386,52 @@ def main(config, args):
     else:
         raise Exception(f"unknown scheduler type: {config['sch_type']}")
 
+    if resume_state:
+        optimizer.load_state_dict(resume_state['optimizer_state'])
+        logger.info('Restored optimizer state')
+    if resume_state.get('scheduler_state') is not None:
+        lr_scheduler.load_state_dict(resume_state['scheduler_state'])
+        logger.info('Restored learning-rate scheduler state')
+    elif resume_state:
+        if isinstance(lr_scheduler, LambdaLR):
+            estimated_step = start_epoch * updates_per_epoch
+            lr_scheduler.last_epoch = estimated_step
+            restored_lrs = [
+                base_lr * lr_lambda_fn(estimated_step)
+                for base_lr, lr_lambda_fn in zip(
+                    lr_scheduler.base_lrs, lr_scheduler.lr_lambdas
+                )
+            ]
+            for group, learning_rate in zip(optimizer.param_groups, restored_lrs):
+                group['lr'] = learning_rate
+            lr_scheduler._last_lr = restored_lrs
+            logger.warning(
+                'Legacy checkpoint has no scheduler state; reconstructed LambdaLR '
+                'at estimated optimizer step %d', estimated_step,
+            )
+        else:
+            logger.warning(
+                'Legacy checkpoint has no scheduler state; preserving the optimizer '
+                'learning rate but scheduler patience/history cannot be reconstructed'
+            )
+
+    if resume_state:
+        python_state = resume_state.get('python_random_state')
+        numpy_state = resume_state.get('numpy_random_state', resume_state.get('nrandom_state'))
+        torch_state = resume_state.get('torch_random_state', resume_state.get('trandom_state'))
+        cuda_state = resume_state.get('cuda_random_state')
+        if python_state is not None:
+            random.setstate(python_state)
+        if numpy_state is not None:
+            np.random.set_state(numpy_state)
+        if torch_state is not None:
+            torch.set_rng_state(torch_state)
+        if cuda_state is not None:
+            try:
+                torch.cuda.set_rng_state_all(cuda_state)
+            except Exception as exc:
+                logger.warning('Could not restore CUDA RNG state: %s', exc)
+
     if args.trainer == 'evo':
         from trainer.trainer_evo import Trainer
     elif args.trainer == 'normal':
@@ -326,7 +448,9 @@ def main(config, args):
                       config = config,
                       start_epoch = start_epoch,
                       rank = rank,
+                      resume_state = resume_state,
     )
+    resume_state.clear()
     trainer.train()
 
 

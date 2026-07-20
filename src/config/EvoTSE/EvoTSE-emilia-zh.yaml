@@ -3,13 +3,14 @@ optimizer: !name:torch.optim.Adam
     weight_decay: 0
 
 checkpoint: 1
-continue_from: ''
+continue_from: auto
 load_tar_model_from: chkpt/USEF-TFGridNet/emilia-zh/temp_best.pth.tar
 name: EvoTSE/emilia-zh
 sch_type: LambdaLR
 sch_conf:
-    warm_up_step: 10000
-    total_steps: 100000
+    warm_up_step: auto
+    warm_up_ratio: 0.05
+    total_steps: auto
     target_lr: 0.0001
 
 max_norm: 5
@@ -18,13 +19,24 @@ accumulation_steps: 8
 epochs: 200
 batch_size: 1
 num_workers: 4
+prefetch_factor: 4
 valid_batch_size: 1
 max_samples_per_epoch: 2
+tensorboard: True
+tensorboard_log_interval: 10
+tensorboard_dir: runs/EvoTSE/emilia-zh
+early_stopping: True
+early_stopping_min_epochs: 10
+early_stopping_patience: 8
+early_stopping_min_delta: 0.0
 
 num_spks: 1
 duration: 1.8
 sample_rate: 8000
 seed: 3407
+language: ZH
+max_audio_retries: 5
+min_segment_rms: 0.00001
 
 dataset_type: emilia_group
 emilia_root: /inspire/dataset/emilia/fc71e07
