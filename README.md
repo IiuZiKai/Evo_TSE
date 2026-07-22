@@ -1,30 +1,6 @@
 # EvoTSE
-**demo**: [Click here to view the demo](https://anonymous.4open.science/api/repo/EvoTSE-22C4/file/demo/index.html?v=2a41ace4). If you encounter a **404 error**, please **refresh** the demo page or copy the link into a new window. Alternatively, you can directly browse the `demo/audio_samples` directory to listen to the original audio files.
-## 1. Paper Introduction
 
-**EvoTSE** (Evolving Enrollment for Target Speaker Extraction) addresses two fundamental limitations in Target Speaker Extraction (TSE):
 
-### Problem 1: Speaker Confusion
-TSE aims to extract a specific speaker's voice from a mixture guided by a pre-recorded enrollment audio. However, TSE remains vulnerable to **speaker confusion**, where models mistakenly extract the interfering speaker instead of the target, especially when the interfering speaker shares similar acoustic characteristics with the target.
-
-### Problem 2: Sensitivity to Initial Enrollment Quality
-Conventional TSE relies on a **static inference pipeline**, where performance is fundamentally limited by the quality of the fixed enrollment audio. Poor-quality enrollment (e.g., noisy recording, mismatched emotional state) leads to degraded extraction performance.
-
-### Proposed Solution: Evolving Enrollment
-To overcome these limitations, EvoTSE introduces an **evolving enrollment mechanism** that continuously updates the enrollment through reliability-filtered retrieval over high-confidence historical estimates. Specifically:
-
-![EvoTSE Overview](docs/overview.png)
-
-1. **Memory Evolution**: High-confidence extractions are added to an auxiliary buffer for subsequent extraction iterations
-2. **Contextual Retrieval**: For each new mixture, the system selects the most relevant auxiliary features from the evolving buffer
-3. **Reliability Filtering**: After each extraction, a classifier evaluates whether the extracted speech matches the target (based on speaker and emotion similarity)
-
-This mechanism effectively:
-- **Reduces speaker confusion** by providing better auxiliary references over time
-- **Relaxes quality requirements** for pre-recorded enrollment without relying on additional annotated data
-- **Improves generalization** especially in out-of-domain (OOD) scenarios
-
-Experiments across multiple benchmarks (WSJ, ESD, Libri2Mix) demonstrate that EvoTSE achieves consistent improvements, particularly in OOD scenarios.
 
 ## 2. Source Code Usage
 
@@ -41,7 +17,18 @@ pip install -r requirements.txt
 pip install .
 ```
 
-### 2.2 Data Preparation
+- 如果推理遇到报错``cannot import name 'DTensor' from 'torch.distributed.tensor'``，尝试重装transformers，一个可行的版本``transformers==4.43.3``
+
+- 如果推理报错ECAPA-TDNN找不到，在``src/``下手动下载
+  ```
+  mkdir -p wespeaker_local/wespeaker_models/Wespeaker/wespeaker-ecapa-tdnn512-LM
+  cd wespeaker_local/wespeaker_models/Wespeaker/wespeaker-ecapa-tdnn512-LM
+
+  wget https://hf-mirror.com/Wespeaker/wespeaker-ecapa-tdnn512-LM/resolve/main/avg_model.pt
+  wget https://hf-mirror.com/Wespeaker/wespeaker-ecapa-tdnn512-LM/resolve/main/config.yaml
+  ```
+
+### 2.2 Data Preparation（原仓库，不使用）
 
 Prepare your dataset with the following structure:
 - `mix.scp`: Mixed audio paths
@@ -69,7 +56,7 @@ bash train_evo.sh <config_path> <cuda_devices> <port>
 ```
 
 
-### 2.4 Inference Scripts
+### 2.4 Inference Scripts（原仓库，不使用）
 
 #### 2.4.1 inference.sh - Standard Inference
 
@@ -126,21 +113,7 @@ Path existence checks run in ordered batches: filesystem calls are parallel, whi
 records and rejection counters are consumed in the original JSONL order. This does
 not change manifests or recipes produced from the same input and seed.
 
-Optionally copy the manifest-referenced MP3 files to node-local storage before
-training (replace `de` with the prepared language directory as needed):
 
-```bash
-python data_process/cache_emilia_audio.py \
-  --manifest-dir data/emilia/de \
-  --source-root /inspire/dataset/emilia/fc71e07 \
-  --cache-root /tmp/emilia-cache \
-  --workers 16
-```
-
-The copy is byte-for-byte and resumable. Only after `.complete.json` appears, set
-`emilia_root: /tmp/emilia-cache` in the training config. `/tmp` is node-local and
-may be cleared after a reboot or job cleanup; an incomplete cache must not replace
-the `/inspire` root.
 
 Speakers, rather than utterances, are split across train/valid/test. Each evaluation
 split receives approximately 2.5% of eligible speakers, with adaptive bounds that
@@ -167,10 +140,7 @@ GPU count, accumulation setting, and epoch count. Training samples with a broken
 decode or unusably silent crop are retried deterministically according to
 `max_audio_retries`; fixed evaluation recipes fail with the exact audio path.
 
-To use DE instead of ZH, prepare into `data/emilia/de` and change `language`,
-`manifest_dir`, `name`, `tensorboard_dir`, and the Stage-II `load_tar_model_from`
-path consistently. This keeps DE and ZH manifests/checkpoints separate without
-duplicating the full model configuration.
+
 
 TensorBoard scalars are written below `runs/`:
 
@@ -181,14 +151,74 @@ tensorboard --logdir runs --bind_all --port 6006
 The dashboards include batch/epoch training loss, validation loss, SI-SNR, SI-SNRi,
 learning rate, data wait time, step time, samples/second, and the early-stop counter.
 
-Evaluate either checkpoint on the deterministic test recipes:
+### 3.1 Emilia Evaluation
+
+Use `evaluate_emilia.py` for Emilia validation and test. It reconstructs mixtures
+online from the fixed recipes created by `prepare_emilia.py`; it does not draw new
+random examples or require pre-generated mixture WAV files.
+
+- Stage-I loads one mixture and one enrollment utterance at a time. With the
+  default preparation settings, the test set contains 2000 fixed recipes.
+- Stage-II loads an ordered sequence with shape `(1, N, T)` plus the initial
+  enrollment. The model processes the sequence in order and evolves its enrollment
+  buffer within that sequence. The default test set contains 200 sequences with
+  `N=8`, or 1600 evaluated segments. The printed `samples` count is the number of
+  sequences, not the number of segments.
+
+Evaluate the best Stage-I and Stage-II checkpoints:
 
 ```bash
 python evaluate_emilia.py \
   --config config/USEF-TFGridNet/USEF-TFGridNet-emilia-zh.yaml \
-  --checkpoint chkpt/USEF-TFGridNet/emilia-zh/temp_best.pth.tar
+  --checkpoint chkpt/USEF-TFGridNet/emilia-zh/temp_best.pth.tar \
+  --split test \
+  --device cuda:0 \
+  --num-workers 4
 
 python evaluate_emilia.py \
   --config config/EvoTSE/EvoTSE-emilia-zh.yaml \
-  --checkpoint chkpt/EvoTSE/emilia-zh/temp_best.pth.tar
+  --checkpoint chkpt/EvoTSE/emilia-zh/temp_best.pth.tar \
+  --split test \
+  --device cuda:0 \
+  --num-workers 4
 ```
+
+
+
+The evaluator reports:
+
+- **SI-SNR (dB)**: scale-invariant signal-to-noise ratio between the extracted
+  signal and the clean target. Higher is better. The Stage-I optimization loss is
+  `-SI-SNR`, so a loss of `-10` corresponds approximately to `10 dB` SI-SNR.
+- **SI-SNRi (dB)**: extraction improvement over the input mixture,
+  `SI-SNR(estimate, target) - SI-SNR(mixture, target)`. Higher is better and a
+  useful model should normally achieve a value above zero.
+
+Validation uses the fixed validation recipes every epoch. `temp_best.pth.tar` is
+selected using the lowest validation loss; evaluate this checkpoint on the test
+recipes only after model selection. Do not select epochs using test results.
+
+The current Emilia evaluator does not compute PESQ, STOI, DNSMOS, or speaker
+verification accuracy. SI-SNRi is the primary extraction metric, while SI-SNR is
+the primary absolute reconstruction metric. For a formal speaker-confusion study,
+speaker similarity or speaker-verification accuracy should be reported separately.
+
+Stage-I and Stage-II currently use different recipe files. Their headline scores
+are useful individually, but the difference between them is not a strictly paired
+measurement of the EvoTSE gain. A controlled comparison should run the Stage-I
+baseline and Stage-II EvoTSE on the same Stage-II mixture sequences.
+
+### 3.2 Waveform Inference
+
+The legacy `inference.sh`/`inference.py` path is intended for the original
+WSJ/ESD/Libri2Mix-style datasets. It reads a mixture directory and a
+`spk_group.json`, processes each speaker group, and writes extracted WAV files to
+`dump_dir`. It does not calculate evaluation metrics; the legacy
+`data_process/compute_sisdr*.py` scripts evaluate exported files separately.
+
+This legacy shell script contains dataset-specific absolute paths and is not the
+recommended Emilia entry point. Also, `--spk_sim_throld` is currently accepted by
+`inference.py` but is not applied to the model, so changing that command-line value
+does not currently change the decision threshold. Use `evaluate_emilia.py` for the
+fixed Emilia benchmark until a dedicated real-audio Emilia inference wrapper is
+added.
