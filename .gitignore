@@ -1,1 +1,6 @@
 demo/
+src/chkpt/
+*.pyc
+*.log
+*.pt
+events.out.tfevents*

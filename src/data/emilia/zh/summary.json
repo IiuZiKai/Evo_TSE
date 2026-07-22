@@ -1,0 +1,32 @@
+{
+  "scan": {
+    "jsonl_files": 92,
+    "accepted_utterances": 15903036,
+    "eligible_speakers": 429350,
+    "rejected": {
+      "speaker_below_min_utterances": 1324799,
+      "too_long": 393,
+      "too_short": 2741069
+    }
+  },
+  "splits": {
+    "train": {
+      "utterances": 15830989,
+      "speakers": 427350
+    },
+    "valid": {
+      "utterances": 36115,
+      "speakers": 1000
+    },
+    "test": {
+      "utterances": 35932,
+      "speakers": 1000
+    }
+  },
+  "config": {
+    "root": "/inspire/dataset/emilia/fc71e07",
+    "language": "ZH",
+    "seed": 3407,
+    "stage2_n": 8
+  }
+}
