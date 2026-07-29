@@ -10,6 +10,7 @@ from torch.utils.data import DataLoader
 
 from dataset.emilia import EmiliaTSEDataset, EmiliaTSEGroupDataset
 from utils.losses import sisnr
+import tqdm
 
 
 def _dataset(config, split):
@@ -41,6 +42,7 @@ def _dataset(config, split):
 
 
 def _load_checkpoint(model, path):
+    print(f"Loading checkpoint from {path}")
     checkpoint = torch.load(path, map_location='cpu')
     state = checkpoint.get('model_state_dict', checkpoint.get('state_dict', checkpoint))
     state = {key.removeprefix('module.'): value for key, value in state.items()}
@@ -63,6 +65,7 @@ def main():
     model = config['modules']['masknet'].to(device)
     _load_checkpoint(model, args.checkpoint)
     model.eval()
+    print(f"Evaluating {args.checkpoint} on {args.split} split")
 
     dataset = _dataset(config, args.split)
     loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=args.num_workers)
@@ -70,7 +73,7 @@ def main():
     total_sisnri = 0.0
     count = 0
     with torch.no_grad():
-        for mixture, source, aux, _, _ in loader:
+        for mixture, source, aux, _, _ in tqdm.tqdm(loader, desc="Evaluating"):
             if args.max_samples and count >= args.max_samples:
                 break
             mixture = mixture.to(device)

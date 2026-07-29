@@ -1,0 +1,74 @@
+optimizer: !name:torch.optim.Adam
+    lr: 0.0001
+    weight_decay: 0
+
+checkpoint: 1
+continue_from: auto
+sch_type: ReduceLR
+max_norm: 5
+print_freq: 100
+name: USEF-TFGridNet/emilia-all
+accumulation_steps: 1
+epochs: 200
+batch_size: 2
+num_workers: 4
+prefetch_factor: 4
+valid_batch_size: 1
+tensorboard: True
+tensorboard_log_interval: 10
+tensorboard_dir: runs/USEF-TFGridNet/emilia-all
+early_stopping: True
+early_stopping_min_epochs: 10
+early_stopping_patience: 8
+early_stopping_min_delta: 0.0
+
+num_spks: 1
+duration: 4.0
+aux_duration: 3.0
+sample_rate: 8000
+seed: 3407
+language: ALL
+max_audio_retries: 5
+min_segment_rms: 0.00001
+
+dataset_type: emilia
+emilia_root: /root/sj-tmp/data/Emilia_complete_spk2_repacked_temp
+manifest_dir: data/emilia/all
+train_manifest: train.jsonl
+valid_manifest: valid.jsonl
+valid_recipe: valid_stage1_recipes.jsonl
+train_samples_per_epoch: 100000
+snr_db: [-5.0, 5.0]
+
+out_channels: 256
+
+STFT: !new:utils.feature.STFT
+    n_fft: 128
+    hop_length: 64
+    win_length: 128
+
+iSTFT: !new:utils.feature.iSTFT
+    n_fft: 128
+    hop_length: 64
+    win_length: 128
+
+real_att: !new:models.local.TFgridnet.TF_gridnet_attentionblock
+    emb_dim: 128
+    n_freqs: 65
+    n_head: 4
+    approx_qk_dim: 512
+
+MaskNet: !new:models.model_USEF_TFGridNet.Tar_Model
+    stft: !ref <STFT>
+    istft: !ref <iSTFT>
+    real_att: !ref <real_att>
+    n_freqs: 65
+    hidden_channels: 256
+    n_head: 4
+    emb_dim: 128
+    emb_ks: 1
+    emb_hs: 1
+    num_layers: 6
+
+modules:
+    masknet: !ref <MaskNet>

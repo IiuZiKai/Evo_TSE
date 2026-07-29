@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import random
@@ -79,11 +80,54 @@ class _EmiliaBase(Dataset):
         return random.Random(self.seed + self.epoch * 1_000_003 + int(index))
 
     def _path(self, item: dict) -> Path:
-        path = Path(str(item["wav"]))
+        raw = item.get("audio_tar", item.get("wav"))
+        if raw is None:
+            raise RecoverableAudioError(
+                f"Emilia record {item.get('id')} has neither audio_tar nor wav"
+            )
+        path = Path(str(raw))
         return path if path.is_absolute() else self.root / path
 
     def _decode(self, item: dict) -> torch.Tensor:
         path = self._path(item)
+        if all(
+            field in item for field in ("audio_tar", "audio_offset", "audio_length")
+        ):
+            try:
+                import soundfile as sf
+                import torchaudio
+
+                offset = int(item["audio_offset"])
+                length = int(item["audio_length"])
+                if offset < 0 or length <= 0:
+                    raise ValueError(f"invalid offset/length: {offset}/{length}")
+                with path.open("rb") as handle:
+                    handle.seek(offset)
+                    payload = handle.read(length)
+                if len(payload) != length:
+                    raise IOError(
+                        f"short tar read: expected={length}, actual={len(payload)}"
+                    )
+                array, source_rate = sf.read(
+                    io.BytesIO(payload), dtype="float32", always_2d=True
+                )
+                array = np.asarray(array, dtype=np.float32).mean(axis=1)
+                waveform = torch.from_numpy(array).to(torch.float32)
+                if int(source_rate) != self.sample_rate:
+                    waveform = torchaudio.functional.resample(
+                        waveform, int(source_rate), self.sample_rate
+                    )
+                waveform = waveform.contiguous()
+                if waveform.numel() == 0 or not bool(torch.isfinite(waveform).all()):
+                    raise ValueError("decoded audio is empty or non-finite")
+                return waveform
+            except Exception as exc:
+                raise RecoverableAudioError(
+                    f"Failed to decode Emilia tar audio id={item.get('id')} "
+                    f"tar={path} offset={item.get('audio_offset')} "
+                    f"length={item.get('audio_length')}: {exc}"
+                ) from exc
+
         torchaudio_error = None
         try:
             import torchaudio

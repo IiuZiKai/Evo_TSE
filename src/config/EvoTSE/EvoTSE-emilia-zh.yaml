@@ -105,8 +105,8 @@ MaskNet: !new:models.model_USEF_TF_Chain.SequentialTar_Model
     aux_replacer_cls: models.evo_comp.aux_replacer.DefaultReplacer
 
     speaker_model_dir: wespeaker_local/wespeaker_models/Wespeaker/wespeaker-ecapa-tdnn512-LM
-    emotion_model_dir: iic/emotion2vec_plus_large
-    emotion_hub: hf
+    emotion_model_dir: /root/sj-tmp/rixi.xu/models/emotion2vec_plus_large
+    emotion_hub: ms
 
     silence_removal_enabled: True
     silence_removal_frame_size: 0.025

@@ -88,7 +88,159 @@ This script iterates through multiple emotional conditions and computes metrics 
 
 For more details on the model architecture and training procedure, please refer to the paper in the `docs/` directory and the code in the `src/` directory.
 
-## 3. Training on Emilia-ZH
+## 3. 全量六语言 tar 版 Emilia（当前推荐）
+
+### 3.1 数据已经生成完成
+
+新版数据根目录：
+
+```text
+/root/sj-tmp/data/Emilia_complete_spk2_repacked_temp
+```
+
+Evo-TSE 使用的 speaker-disjoint 划分已经生成到：
+
+```text
+src/data/emilia/all/
+├── train.jsonl
+├── valid.jsonl
+├── test.jsonl
+├── valid_stage1_recipes.jsonl
+├── test_stage1_recipes.jsonl
+├── valid_stage2_recipes.jsonl
+├── test_stage2_recipes.jsonl
+└── summary.json
+```
+
+本次不是抽样检查，而是完整扫描 `metadata/dataset_metadata.jsonl` 两遍后生成的正式结果：
+
+| split | 语音数 | 说话人数 |
+| --- | ---: | ---: |
+| train | 10,492,872 | 547,064 |
+| valid | 17,638 | 1,000 |
+| test | 23,322 | 1,000 |
+
+总计 10,533,832 条语音、549,064 个说话人，覆盖 DE、EN、FR、JA、KO、ZH 六种语言。同一说话人的全部语音只属于一个 split，不存在 train/valid/test 说话人泄漏。新版 Dataset 直接使用 `audio_tar + audio_offset + audio_length` 随机读取并解码，不需要展开 tar。
+
+如无意改变随机种子或划分策略，不需要再次运行数据生成脚本。需要重建时使用：
+
+```bash
+cd /root/sj-tmp/rixi.xu/Evo_TSE
+PYTHONPATH=src /root/sj-tmp/rixi.xu/evo-tse/bin/python \
+  src/data_process/prepare_emilia_tar.py \
+  --metadata /root/sj-tmp/data/Emilia_complete_spk2_repacked_temp/metadata/dataset_metadata.jsonl \
+  --output src/data/emilia/all \
+  --seed 3407 \
+  --min-utterances 2 \
+  --valid-speakers 1000 \
+  --test-speakers 1000 \
+  --stage2-n 8
+```
+
+### 3.2 必须按两阶段训练
+
+这套工程不是在“一阶段”和“两阶段”中任选一个。要训练最终的 EvoTSE，顺序是：
+
+1. **Stage-I：USEF-TFGridNet 基础目标说话人提取模型**。从头训练普通 TSE backbone。
+2. **Stage-II：EvoTSE**。加载 Stage-I 的最佳 `Tar_Model` checkpoint，再训练动态 enrollment、memory bank 等 EvoTSE 部分。
+
+只需要普通 TSE baseline 时可以停在 Stage-I；要得到 EvoTSE 必须继续 Stage-II。
+
+### 3.3 使用 Conda 环境和 GPU 4
+
+进入源码目录并激活指定环境：
+
+```bash
+source /root/sj-tmp/rixi.xu/evo-tse/bin/activate
+cd /root/sj-tmp/rixi.xu/Evo_TSE/src
+```
+
+先运行 Stage-I：
+
+```bash
+bash train_normal.sh \
+  config/USEF-TFGridNet/USEF-TFGridNet-emilia-all.yaml \
+  4 \
+  12345
+```
+
+这里的 `4` 是物理 GPU 编号。脚本会设置 `CUDA_VISIBLE_DEVICES=4`，因此训练进程内部看到的是逻辑设备 `cuda:0`，这是正常现象。
+
+Stage-I 的 checkpoint 写入：
+
+```text
+chkpt/USEF-TFGridNet/emilia-all/
+```
+
+等待下面的最佳 checkpoint 产生后，再启动 Stage-II：
+
+```text
+chkpt/USEF-TFGridNet/emilia-all/temp_best.pth.tar
+```
+
+Stage-II 命令：
+
+```bash
+bash train_evo.sh \
+  config/EvoTSE/EvoTSE-emilia-all.yaml \
+  4 \
+  12346
+```
+
+Stage-II 配置会自动从 Stage-I 的 `temp_best.pth.tar` 初始化，输出写入：
+
+```text
+chkpt/EvoTSE/emilia-all/
+```
+
+两个配置均使用 `continue_from: auto`。训练中断后，重新执行完全相同的命令会自动选择对应实验目录中最新且可读取的 `epochN.pth.tar` 恢复。不要同时运行两个阶段；Stage-II 必须等 Stage-I 最佳 checkpoint 已经存在。
+
+全量 `train.jsonl` 有约 1,049 万行。程序启动时会先在 CPU 内存中解析 manifest 和建立 speaker 分组，所以在开始占用 GPU 前可能等待数分钟。当前机器内存足够，这不代表程序卡死。
+
+### 3.4 TensorBoard 与日志
+
+训练日志分别位于：
+
+```text
+logs/USEF-TFGridNet/emilia-all/
+logs/EvoTSE/emilia-all/
+```
+
+TensorBoard：
+
+```bash
+tensorboard --logdir runs --bind_all --port 6006
+```
+
+### 3.5 在 GPU 4 上评估
+
+Stage-I test：
+
+```bash
+CUDA_VISIBLE_DEVICES=4 python evaluate_emilia.py \
+  --config config/USEF-TFGridNet/USEF-TFGridNet-emilia-all.yaml \
+  --checkpoint chkpt/USEF-TFGridNet/emilia-all/temp_best.pth.tar \
+  --split test \
+  --device cuda:0 \
+  --num-workers 4
+```
+
+Stage-II test：
+
+```bash
+CUDA_VISIBLE_DEVICES=4 python evaluate_emilia.py \
+  --config config/EvoTSE/EvoTSE-emilia-all.yaml \
+  --checkpoint chkpt/EvoTSE/emilia-all/temp_best.pth.tar \
+  --split test \
+  --device cuda:0 \
+  --num-workers 4
+```
+
+注意：设置 `CUDA_VISIBLE_DEVICES=4` 后必须使用 `--device cuda:0`，不能写 `cuda:4`。
+
+---
+
+## 4. 旧版 Emilia-ZH 流程（保留参考）
 
 Emilia clean utterances are mixed online for training. Validation and test use fixed
 recipes, so no mixed-audio corpus needs to be stored.

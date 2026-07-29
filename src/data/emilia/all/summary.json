@@ -1,0 +1,58 @@
+{
+  "source_metadata": "/root/sj-tmp/data/Emilia_complete_spk2_repacked_temp/metadata/dataset_metadata.jsonl",
+  "seed": 3407,
+  "min_utterances": 2,
+  "stage2_n": 8,
+  "source": {
+    "utterances": 10533832,
+    "speakers": 549064,
+    "languages": {
+      "de": 171463,
+      "en": 5210167,
+      "fr": 120817,
+      "ja": 257890,
+      "ko": 7994,
+      "zh": 4765501
+    }
+  },
+  "eligible_speakers": 549064,
+  "excluded_utterances_below_min": 0,
+  "splits": {
+    "train": {
+      "utterances": 10492872,
+      "speakers": 547064,
+      "languages": {
+        "de": 170820,
+        "en": 5189678,
+        "fr": 120516,
+        "ja": 256479,
+        "ko": 7932,
+        "zh": 4747447
+      }
+    },
+    "valid": {
+      "utterances": 17638,
+      "speakers": 1000,
+      "languages": {
+        "de": 277,
+        "en": 8961,
+        "fr": 93,
+        "ja": 716,
+        "ko": 8,
+        "zh": 7583
+      }
+    },
+    "test": {
+      "utterances": 23322,
+      "speakers": 1000,
+      "languages": {
+        "de": 366,
+        "en": 11528,
+        "fr": 208,
+        "ja": 695,
+        "ko": 54,
+        "zh": 10471
+      }
+    }
+  }
+}

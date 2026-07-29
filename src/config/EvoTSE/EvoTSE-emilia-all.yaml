@@ -1,0 +1,118 @@
+optimizer: !name:torch.optim.Adam
+    lr: 0.0001
+    weight_decay: 0
+
+checkpoint: 1
+continue_from: auto
+load_tar_model_from: chkpt/USEF-TFGridNet/emilia-all/temp_best.pth.tar
+name: EvoTSE/emilia-all
+sch_type: LambdaLR
+sch_conf:
+    warm_up_step: auto
+    warm_up_ratio: 0.05
+    total_steps: auto
+    target_lr: 0.0001
+
+max_norm: 5
+print_freq: 100
+accumulation_steps: 8
+epochs: 200
+batch_size: 1
+num_workers: 4
+prefetch_factor: 4
+valid_batch_size: 1
+max_samples_per_epoch: 2
+tensorboard: True
+tensorboard_log_interval: 10
+tensorboard_dir: runs/EvoTSE/emilia-all
+early_stopping: True
+early_stopping_min_epochs: 10
+early_stopping_patience: 8
+early_stopping_min_delta: 0.0
+
+num_spks: 1
+duration: 1.8
+sample_rate: 8000
+seed: 3407
+language: ALL
+max_audio_retries: 5
+min_segment_rms: 0.00001
+
+dataset_type: emilia_group
+emilia_root: /root/sj-tmp/data/Emilia_complete_spk2_repacked_temp
+manifest_dir: data/emilia/all
+train_manifest: train.jsonl
+valid_manifest: valid.jsonl
+valid_recipe: valid_stage2_recipes.jsonl
+train_samples_per_epoch: 10000
+snr_db: [-5.0, 5.0]
+N: 8
+
+out_channels: 256
+
+STFT: !new:utils.feature.STFT
+    n_fft: 128
+    hop_length: 64
+    win_length: 128
+
+iSTFT: !new:utils.feature.iSTFT
+    n_fft: 128
+    hop_length: 64
+    win_length: 128
+
+real_att: !new:models.local.TFgridnet.TF_gridnet_attentionblock
+    emb_dim: 128
+    n_freqs: 65
+    n_head: 4
+    approx_qk_dim: 512
+
+MaskNet: !new:models.model_USEF_TF_Chain.SequentialTar_Model
+    stft: !ref <STFT>
+    istft: !ref <iSTFT>
+    real_att: !ref <real_att>
+    n_freqs: 65
+    hidden_channels: 256
+    n_head: 4
+    emb_dim: 128
+    emb_ks: 1
+    emb_hs: 1
+    num_layers: 6
+    input_sample_rate: 8000
+
+    tar_model_cls: models.model_USEF_TFGridNet.Tar_Model
+    tar_model_cfg:
+        kv_chunk_win: 10
+        shuffle_aux: False
+        shuffle_during_eval: False
+
+    pre_init_aux: True
+    speaker_net_sr: 16000
+    max_buffer_num: 16
+
+    classifier_cls: models.evo_comp.classifier_api.ThresholdClassifier
+    classifier_cfg:
+        decision_threshold: 0.75
+
+    aux_builder_cls: models.evo_comp.aux_builder.SampleSegmentAuxBuilder
+    aux_builder_cfg:
+        clip_ratio: 0.5
+        segment_len: 500
+
+    aux_selector_cls: models.evo_comp.aux_selector.TopKSelector
+    aux_selector_cfg:
+        top_k: 3
+
+    aux_replacer_cls: models.evo_comp.aux_replacer.DefaultReplacer
+
+    speaker_model_dir: wespeaker_local/wespeaker_models/Wespeaker/wespeaker-ecapa-tdnn512-LM
+    emotion_model_dir: /root/sj-tmp/rixi.xu/models/emotion2vec_plus_large
+    emotion_hub: ms
+
+    silence_removal_enabled: True
+    silence_removal_frame_size: 0.025
+    silence_removal_frame_shift: 0.01
+    silence_removal_energy_th_ratio: 0.1
+    silence_removal_min_non_silence_dur: 0.05
+
+modules:
+    masknet: !ref <MaskNet>
