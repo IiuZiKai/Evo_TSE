@@ -73,10 +73,11 @@ class SampleSegmentAuxBuilder(nn.Module):
     接口统一使用dict传参，便于扩展不同策略
     """
 
-    def __init__(self, clip_ratio=0.3, segment_len=500):
+    def __init__(self, clip_ratio=0.3, segment_len=500, min_segment_len=65):
         super().__init__()
         self.clip_ratio = clip_ratio
         self.segment_len = segment_len
+        self.min_segment_len = min_segment_len
 
     def forward(self, inputs: dict):
         aux_list = inputs.get('aux_list')
@@ -112,9 +113,11 @@ class SampleSegmentAuxBuilder(nn.Module):
         for w in proc_wavs:
             T = w.shape[-1]
             if T < self.segment_len:
-                all_segments.append(w)
+                if T >= self.min_segment_len:
+                    all_segments.append(w)
             else:
                 num_segments = T // self.segment_len
+                first_segment_index = len(all_segments)
                 for i in range(num_segments):
                     start = i * self.segment_len
                     end = start + self.segment_len
@@ -123,7 +126,18 @@ class SampleSegmentAuxBuilder(nn.Module):
                 if T % self.segment_len > 0:
                     start = num_segments * self.segment_len
                     seg = w[..., start:]
-                    all_segments.append(seg)
+                    if seg.shape[-1] >= self.min_segment_len:
+                        all_segments.append(seg)
+                    elif num_segments > 0:
+                        # 过短尾段无法满足下游 STFT 的反射填充要求，
+                        # 因此并入前一完整片段，既保留样本又避免随机抽中非法短音频。
+                        last = first_segment_index + num_segments - 1
+                        all_segments[last] = torch.cat(
+                            [all_segments[last], seg], dim=-1
+                        )
+
+        if len(all_segments) == 0:
+            return fallback_aux
 
         num_select = max(1, int(len(all_segments) * self.clip_ratio))
         selected_indices = random.sample(range(len(all_segments)), num_select)

@@ -4,3 +4,6 @@ src/chkpt/
 *.log
 *.pt
 events.out.tfevents*
+*.wav
+*.jsonl
+*.json

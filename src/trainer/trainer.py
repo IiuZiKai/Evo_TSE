@@ -9,6 +9,7 @@ import numpy as np
 import soundfile as sf
 import json
 from PIL import Image
+from contextlib import nullcontext
 
 from utils.losses import batchMean_sisnrLoss
 from torch.optim.lr_scheduler import ReduceLROnPlateau,LinearLR, SequentialLR,LambdaLR
@@ -17,13 +18,18 @@ from trainer.training_utils import all_ranks_finite, atomic_torch_save, preserve
 class Trainer(object):
     
     def __init__(self, chkpt_dir, data, model, optimizer, scheduler, logger, config,
-                 start_epoch, rank=0, resume_state=None):
+                 start_epoch, rank=0, resume_state=None, accelerator=None):
         self.tr_loader = data['tr_loader']
         self.cv_loader = data['cv_loader']
         
         self.model = model
         self.optimizer = optimizer
         self.scheduler = scheduler
+        if accelerator is None:
+            raise ValueError('accelerator must be provided')
+        self.accelerator = accelerator
+        self.device = accelerator.device
+        self.scheduler_type = config['sch_type']
 
         # Training config
         self.epochs = config['epochs']
@@ -97,6 +103,8 @@ class Trainer(object):
             self.hop_length = 64
 
     def _set_data_epoch(self, epoch):
+        if hasattr(self.tr_loader, 'set_epoch'):
+            self.tr_loader.set_epoch(epoch)
         sampler = getattr(self.tr_loader, 'sampler', None)
         if hasattr(sampler, 'set_epoch'):
             sampler.set_epoch(epoch)
@@ -107,7 +115,7 @@ class Trainer(object):
     def _checkpoint_state(self, epoch):
         return {
             'epoch': epoch,
-            'model_state_dict': self.model.state_dict(),
+            'model_state_dict': self.accelerator.get_state_dict(self.model),
             'optimizer_state': self.optimizer.state_dict(),
             'scheduler_state': self.scheduler.state_dict(),
             'best_val_loss': self.best_val_loss,
@@ -125,17 +133,27 @@ class Trainer(object):
             for parameter in self.model.parameters():
                 if parameter.grad is not None:
                     parameter.grad.mul_(gradient_scale)
-        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_norm)
-        if not all_ranks_finite(grad_norm):
+        grad_norm = self.accelerator.clip_grad_norm_(
+            self.model.parameters(), self.max_norm
+        )
+        gradients_finite = all_ranks_finite(grad_norm)
+        if not gradients_finite:
             self.logger.warning('Skipping optimizer step with non-finite gradients')
+            if self.accelerator.scaler is not None:
+                self.optimizer.step()
             self.optimizer.zero_grad(set_to_none=True)
-            return
+            return False
         self.optimizer.step()
+        step_was_skipped = self.accelerator.optimizer_step_was_skipped
         self.optimizer.zero_grad(set_to_none=True)
+        if step_was_skipped:
+            self.logger.warning('Accelerate GradScaler skipped optimizer step')
+            return False
         self.global_step += 1
-        if isinstance(self.scheduler, LambdaLR):
+        if self.scheduler_type in {'LambdaLR', 'CosLR'}:
             self.scheduler.step()
-        
+        return True
+
     def _run_train_epoch(self, epoch):
 
         start = time.time()
@@ -152,14 +170,15 @@ class Trainer(object):
             step_start = data_ready
 
             mixture, source, embd, ilens,info = data
-            mixture = mixture.cuda(non_blocking=True)
-            source = source.cuda(non_blocking=True)
-            embd = embd.cuda(non_blocking=True)
-            ilens = ilens.cuda(non_blocking=True)
+            mixture = mixture.to(self.device, non_blocking=True)
+            source = source.to(self.device, non_blocking=True)
+            embd = embd.to(self.device, non_blocking=True)
+            ilens = ilens.to(self.device, non_blocking=True)
             
             initial_aux = embd.clone() if isinstance(embd, torch.Tensor) else embd
             
-            model_output = self.model(mixture, embd)
+            with self.accelerator.autocast():
+                model_output = self.model(mixture, embd)
             
             if isinstance(model_output, dict):
                 estimate_source = model_output['est_list']
@@ -177,7 +196,7 @@ class Trainer(object):
             
         
             
-            loss = batchMean_sisnrLoss(estimate_source, source)
+            loss = batchMean_sisnrLoss(estimate_source.float(), source.float())
             if not all_ranks_finite(loss):
                 self.logger.warning(
                     'Skipping non-finite training loss at epoch %d batch %d',
@@ -187,7 +206,16 @@ class Trainer(object):
                 accumulated_batches = 0
                 last_batch_end = time.perf_counter()
                 continue
-            (loss / self.accumulation_steps).backward()
+            sync_gradients = (
+                accumulated_batches + 1 == self.accumulation_steps
+                or i + 1 == len(data_loader)
+            )
+            sync_context = (
+                nullcontext() if sync_gradients
+                else self.accelerator.no_sync(self.model)
+            )
+            with sync_context:
+                self.accelerator.backward(loss)
             accumulated_batches += 1
             if accumulated_batches == self.accumulation_steps:
                 self._optimizer_step()
@@ -249,15 +277,16 @@ class Trainer(object):
         for i, (data) in enumerate(data_loader):
 
             mixture, source, embd, ilens,info = data
-            mixture = mixture.cuda(non_blocking=True)
-            source = source.cuda(non_blocking=True)
-            embd = embd.cuda(non_blocking=True)
-            ilens = ilens.cuda(non_blocking=True)
+            mixture = mixture.to(self.device, non_blocking=True)
+            source = source.to(self.device, non_blocking=True)
+            embd = embd.to(self.device, non_blocking=True)
+            ilens = ilens.to(self.device, non_blocking=True)
             
         
             initial_aux = embd.clone() if isinstance(embd, torch.Tensor) else embd
             
-            model_output = self.model(mixture, embd)
+            with self.accelerator.autocast():
+                model_output = self.model(mixture, embd)
             
             if isinstance(model_output, dict):
                 estimate_source = model_output['est_list']
@@ -273,8 +302,12 @@ class Trainer(object):
                 save_embd = embd
             
             min_len = min(estimate_source.shape[1], source.shape[1])
-            loss = batchMean_sisnrLoss(estimate_source[:,:min_len], source[:,:min_len])
-            mixture_loss = batchMean_sisnrLoss(mixture[:,:min_len], source[:,:min_len])
+            loss = batchMean_sisnrLoss(
+                estimate_source[:, :min_len].float(), source[:, :min_len].float()
+            )
+            mixture_loss = batchMean_sisnrLoss(
+                mixture[:, :min_len].float(), source[:, :min_len].float()
+            )
             if not all_ranks_finite(torch.stack((loss, mixture_loss))):
                 raise RuntimeError(
                     f'Non-finite validation metric at epoch {epoch + 1} batch {i + 1}'
@@ -298,8 +331,7 @@ class Trainer(object):
             dtype=torch.float64,
             device=mixture.device,
         )
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.SUM)
+        stats = self.accelerator.reduce(stats, reduction='sum')
         total_loss, total_sisnr, total_sisnri, sample_count = stats.tolist()
         torch.cuda.empty_cache()
 
@@ -368,7 +400,7 @@ class Trainer(object):
                     epoch + 1, time.time() - start, val_loss))
             self.logger.info('-' * 85)
 
-            if isinstance(self.scheduler, ReduceLROnPlateau):
+            if self.scheduler_type == 'ReduceLR':
                 self.scheduler.step(val_loss)
 
             is_best = val_loss < (
@@ -402,8 +434,7 @@ class Trainer(object):
                 )
                 self.writer.flush()
 
-            if hasattr(torch.distributed, 'is_initialized') and torch.distributed.is_initialized():
-                torch.distributed.barrier()
+            self.accelerator.wait_for_everyone()
             if self.rank == 0:
                 state = self._checkpoint_state(epoch + 1)
                 if self.checkpoint:
@@ -425,8 +456,7 @@ class Trainer(object):
             stop_flag = torch.tensor(
                 int(should_stop), device=next(self.model.parameters()).device
             )
-            if torch.distributed.is_available() and torch.distributed.is_initialized():
-                torch.distributed.broadcast(stop_flag, src=0)
+            stop_flag = self.accelerator.reduce(stop_flag, reduction='max')
             if stop_flag.item():
                 if self.rank == 0:
                     self.logger.info(

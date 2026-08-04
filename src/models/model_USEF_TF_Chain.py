@@ -3,10 +3,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import sys
 import os
-import tempfile
 import numpy as np
 import torchaudio
-import torch.distributed as dist
 import importlib
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -77,6 +75,7 @@ class SequentialTar_Model(nn.Module):
         silence_removal_frame_shift=0.01,
         silence_removal_energy_th_ratio=0.1,
         silence_removal_min_non_silence_dur=0.05,
+        collect_debug_info=True,
 
         # Dynamic Tar_Model class selection
         tar_model_cls="models.model_USEF_TFGridNet.Tar_Model",
@@ -123,6 +122,8 @@ class SequentialTar_Model(nn.Module):
             model=emotion_model_dir,
             hub=emotion_hub,
             disable_update=True,
+            # 关闭 emotion2vec 内部进度条，避免训练时反复输出 rtf_avg。
+            disable_pbar=True,
         ) if emotion_model_dir else None
         
 
@@ -205,6 +206,8 @@ class SequentialTar_Model(nn.Module):
         self.silence_removal_frame_shift = silence_removal_frame_shift
         self.silence_removal_energy_th_ratio = silence_removal_energy_th_ratio
         self.silence_removal_min_non_silence_dur = silence_removal_min_non_silence_dur
+        # 关闭后仅省略体积较大的中间波形/决策日志，不参与模型计算。
+        self.collect_debug_info = bool(collect_debug_info)
 
         if speaker_model_dir is None:
             raise ValueError("speaker_model_dir must be specified. It should be a directory containing config.yaml and avg_model.pt")
@@ -413,132 +416,168 @@ class SequentialTar_Model(nn.Module):
             raise AttributeError("Configured classifier does not expose decision_threshold")
         self.classifier.decision_threshold = float(sim_throld)
 
-    def _compute_speaker_embedding(self, audio, sample_rate=8000):
-       
+    def _ensure_stft_safe_aux(self, aux, fallback=None):
+        """Return an auxiliary waveform long enough for centered STFT."""
+        stft = getattr(self.tar_model, "stft", self.stft)
+        min_samples = int(getattr(stft, "n_fft", 128)) // 2 + 1
+        if aux is not None and aux.shape[-1] >= min_samples:
+            return aux
 
-        try:
-            import torchaudio
-            
-          
-            if not isinstance(audio, torch.Tensor):
-                audio = torch.tensor(audio, dtype=torch.float32)
-         
-            if audio.dim() == 1:
-                audio = audio.unsqueeze(0)  # (1, T)
-            elif audio.dim() == 2:
-                pass  # (B, T)
-            else:
-                raise ValueError(f"Unexpected audio dimension: {audio.dim()}")
-        
-            audio = audio.to(torch.float32)
+        aux_samples = None if aux is None else aux.shape[-1]
+        # 辅助音频过短时优先退回原始有效 enrollment；只有没有
+        # 可用回退音频时才补零，并在屏幕打印警告，便于追踪异常样本。
+        if fallback is not None and fallback.shape[-1] >= min_samples:
+            print(
+                f"[Stage-II][WARNING] auxiliary waveform is too short "
+                f"({aux_samples} < {min_samples}); falling back to enrollment "
+                f"with {fallback.shape[-1]} samples.",
+                flush=True,
+            )
+            return fallback
+        if aux is None:
+            print(
+                "[Stage-II][WARNING] auxiliary waveform is missing and no valid "
+                "enrollment fallback is available.",
+                flush=True,
+            )
+            raise RuntimeError("Auxiliary waveform is missing")
 
-            speaker_model_was_training = self.speaker.model.training if hasattr(self.speaker, 'model') else False
-            if speaker_model_was_training:
-                self.speaker.model.eval()
-            embeddings = []
+        print(
+            f"[Stage-II][WARNING] auxiliary waveform is too short "
+            f"({aux_samples} < {min_samples}) and no valid enrollment fallback "
+            f"is available; padding it to {min_samples} samples.",
+            flush=True,
+        )
+        return F.pad(aux, (0, min_samples - aux.shape[-1]))
+
+    def _ensure_embedding_models_device(self, device):
+        """确保冻结的说话人/情感编码器与当前训练进程位于同一设备。"""
+        device = torch.device(device)
+        speaker_device = getattr(self.speaker, "device", torch.device("cpu"))
+        if torch.device(speaker_device) != device:
+            self.speaker.set_device(str(device))
+        self.speaker.model.eval()
+        self.speaker.model.requires_grad_(False)
+
+        if self.emotion_model is not None:
             try:
-                for b in range(audio.shape[0]):
-                    waveform = audio[b:b+1]  # (1, T) - extract_embedding_from_pcm期望的格式
-           
-                    embedding = self.speaker.extract_embedding_from_pcm(waveform, sample_rate)
-                    
-                    if embedding is not None:
-                        if not isinstance(embedding, torch.Tensor):
-                            embedding = torch.as_tensor(embedding)
-                        embeddings.append(embedding.squeeze())
-            finally:
+                emotion_device = next(self.emotion_model.model.parameters()).device
+            except (AttributeError, StopIteration):
+                emotion_device = device
+            if emotion_device != device:
+                self.emotion_model.model.to(device)
+            self.emotion_model.kwargs["device"] = str(device)
 
-                if speaker_model_was_training:
-                    self.speaker.model.train()
-                
-    
-            if len(embeddings) == 0:
-                return None
-            elif len(embeddings) == 1:
-                return embeddings[0]  # (D,)
-            else:
-                return torch.stack(embeddings, dim=0)  # (B, D)
-                    
-        except Exception as e:
-            print(f"Warning: Failed to compute speaker embedding: {e}")
+    def _compute_speaker_embeddings(self, audio, sample_rate=8000):
+        """批量计算冻结的 WeSpeaker embedding，避免逐条执行 GPU 前向。"""
+        try:
+            if not isinstance(audio, torch.Tensor):
+                audio = torch.as_tensor(audio, dtype=torch.float32)
+            if audio.dim() == 1:
+                audio = audio.unsqueeze(0)
+            elif audio.dim() != 2:
+                raise ValueError(f"Unexpected audio dimension: {audio.dim()}")
+
+            output_device = audio.device
+            self._ensure_embedding_models_device(output_device)
+
+            # Kaldi fbank 前端主要在 CPU 上执行；先逐条提取特征，再合并成一个
+            # batch 送入 GPU 上的 ECAPA，减少频繁的小批次 GPU 调用。
+            pcm = audio.detach().to(device="cpu", dtype=torch.float32)
+            if int(sample_rate) != int(self.speaker.resample_rate):
+                pcm = torchaudio.functional.resample(
+                    pcm, int(sample_rate), int(self.speaker.resample_rate)
+                )
+            features = [
+                self.speaker.compute_features(
+                    pcm[index:index + 1],
+                    sample_rate=int(self.speaker.resample_rate),
+                    cmn=True,
+                )
+                for index in range(pcm.shape[0])
+            ]
+            feature_batch = torch.cat(features, dim=0).to(output_device)
+            with torch.inference_mode():
+                embeddings = self.speaker.model(feature_batch)
+                if isinstance(embeddings, tuple):
+                    embeddings = embeddings[-1]
+            return embeddings.detach().to(output_device)
+        except Exception as exc:
+            print(f"Warning: Failed to compute speaker embeddings: {exc}")
             import traceback
             traceback.print_exc()
             return None
 
-    def _get_rank(self):
-        try:
-            if dist.is_available() and dist.is_initialized():
-                return dist.get_rank()
-        except Exception:
-            pass
-        return 0
+    def _compute_speaker_embedding(self, audio, sample_rate=8000):
+        embeddings = self._compute_speaker_embeddings(audio, sample_rate)
+        if embeddings is None:
+            return None
+        return embeddings[0] if embeddings.shape[0] == 1 else embeddings
 
-    def _dump_tmp_wav(self, audio, sample_rate=8000, tag="emo"):
- 
-        if audio.dim() == 2:
-            audio = audio[0:1]
-        elif audio.dim() == 1:
-            audio = audio.unsqueeze(0)
+    @staticmethod
+    def _emotion_label(record):
+        scores = record.get("scores", None)
+        labels = record.get("labels", None)
+        if scores is None or labels is None or len(scores) != len(labels) or not scores:
+            return None
+        return labels[int(np.argmax(scores))]
 
-        tmp_file = tempfile.NamedTemporaryFile(
-            prefix=f"emo_tmp_rank{self._get_rank()}_{tag}_",
-            suffix=".wav",
-            delete=False,
-        )
-        tmp_path = tmp_file.name
-        tmp_file.close()
-        torchaudio.save(tmp_path, audio.detach().cpu(), sample_rate)
-        return tmp_path
-
-    def _compute_emotion_embedding(self, audio, sample_rate=8000, tag="emo"):
-       
+    def _compute_emotion_embeddings(self, audio, sample_rate=8000):
+        """直接从内存批量计算情感 embedding，不再写入临时 WAV 文件。"""
         if self.emotion_model is None or audio is None:
             return None, None
-        tmp_path = None
         try:
-            tmp_path = self._dump_tmp_wav(audio, sample_rate=sample_rate, tag=tag)
-            rec_result = self.emotion_model.generate(
-                tmp_path,
+            if not isinstance(audio, torch.Tensor):
+                audio = torch.as_tensor(audio, dtype=torch.float32)
+            if audio.dim() == 1:
+                audio = audio.unsqueeze(0)
+            elif audio.dim() != 2:
+                raise ValueError(f"Unexpected audio dimension: {audio.dim()}")
+
+            output_device = audio.device
+            self._ensure_embedding_models_device(output_device)
+            arrays = [
+                row.contiguous().numpy()
+                for row in audio.detach().to(device="cpu", dtype=torch.float32)
+            ]
+            model_input = arrays[0] if len(arrays) == 1 else arrays
+            records = self.emotion_model.generate(
+                model_input,
+                fs=int(sample_rate),
+                batch_size=len(arrays),
                 output_dir=None,
                 granularity="utterance",
                 extract_embedding=True,
             )
+            if isinstance(records, dict):
+                records = [records]
+            if not isinstance(records, (list, tuple)) or len(records) != len(arrays):
+                raise RuntimeError(
+                    f"emotion2vec returned {type(records).__name__} with "
+                    f"{len(records) if hasattr(records, '__len__') else 'unknown'} "
+                    f"records for batch size {len(arrays)}"
+                )
 
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
-
-            if isinstance(rec_result, (list, tuple)) and len(rec_result) > 0:
-                rec = rec_result[0]
-            elif isinstance(rec_result, dict):
-                rec = rec_result
-            else:
-                return None, None
-
-            feats = rec.get("feats", None)
-            scores = rec.get("scores", None)
-            labels = rec.get("labels", None)
-
-            emo_emb = None
-            emo_label = None
-            if feats is not None:
-                emo_emb = torch.tensor(np.array(feats), dtype=torch.float32, device=audio.device)
-            if scores is not None and labels is not None and len(scores) == len(labels):
-                best_idx = int(np.argmax(scores))
-                emo_label = labels[best_idx]
-            return emo_emb, emo_label
-        except Exception as e:
-            print(f"Warning: Failed to compute emotion embedding: {e}")
+            embeddings = []
+            labels = []
+            for record in records:
+                feats = record.get("feats", None)
+                if feats is None:
+                    raise RuntimeError("emotion2vec result has no feats")
+                embeddings.append(torch.as_tensor(np.asarray(feats), dtype=torch.float32))
+                labels.append(self._emotion_label(record))
+            return torch.stack(embeddings, dim=0).to(output_device), labels
+        except Exception as exc:
+            print(f"Warning: Failed to compute emotion embeddings: {exc}")
             import traceback
             traceback.print_exc()
             return None, None
-        finally:
-            if tmp_path is not None:
-                try:
-                    os.remove(tmp_path)
-                except Exception:
-                    pass
+
+    def _compute_emotion_embedding(self, audio, sample_rate=8000, tag="emo"):
+        embeddings, labels = self._compute_emotion_embeddings(audio, sample_rate)
+        if embeddings is None:
+            return None, None
+        return embeddings[0] if embeddings.shape[0] == 1 else embeddings, labels[0]
 
     def _cosine_sim(self, a, b):
         if a is None or b is None:
@@ -568,15 +607,12 @@ class SequentialTar_Model(nn.Module):
         emo_sim_vec = {}
         spk_sim_vec = {}
         # init
-        device = mix_spk_emb.device if isinstance(mix_spk_emb, torch.Tensor) else (
-            mix_emo_emb.device if isinstance(mix_emo_emb, torch.Tensor) else None
-        )
         init_spk = self.aux_buffer_list.get('init_aux', {}).get('spk_emb', None)
         init_emo = self.aux_buffer_list.get('init_aux', {}).get('emo_emb', None)
-        if isinstance(init_spk, torch.Tensor) and device is not None:
-            init_spk = init_spk.to(device)
-        if isinstance(init_emo, torch.Tensor) and device is not None:
-            init_emo = init_emo.to(device)
+        if isinstance(init_spk, torch.Tensor) and isinstance(mix_spk_emb, torch.Tensor):
+            init_spk = init_spk.to(mix_spk_emb.device)
+        if isinstance(init_emo, torch.Tensor) and isinstance(mix_emo_emb, torch.Tensor):
+            init_emo = init_emo.to(mix_emo_emb.device)
         if init_spk is not None and mix_spk_emb is not None:
             val = self._cosine_sim(mix_spk_emb, init_spk)
             if val is not None:
@@ -591,10 +627,10 @@ class SequentialTar_Model(nn.Module):
                 continue
             spk = entry.get('spk_emb', None)
             emo = entry.get('emo_emb', None)
-            if isinstance(spk, torch.Tensor) and device is not None:
-                spk = spk.to(device)
-            if isinstance(emo, torch.Tensor) and device is not None:
-                emo = emo.to(device)
+            if isinstance(spk, torch.Tensor) and isinstance(mix_spk_emb, torch.Tensor):
+                spk = spk.to(mix_spk_emb.device)
+            if isinstance(emo, torch.Tensor) and isinstance(mix_emo_emb, torch.Tensor):
+                emo = emo.to(mix_emo_emb.device)
             if spk is not None and mix_spk_emb is not None:
                 val = self._cosine_sim(mix_spk_emb, spk)
                 if val is not None:
@@ -652,11 +688,15 @@ class SequentialTar_Model(nn.Module):
        
         if self.pre_init_aux:
             with torch.no_grad():
-                info['init_aux_bef_tar.wav'] = aux.clone().detach().cpu()
+                if self.collect_debug_info:
+                    info['init_aux_bef_tar.wav'] = aux.detach().cpu()
+                original_aux = aux
                 aux = self._remove_silence(aux, sr=self.input_sample_rate)
+                aux = self._ensure_stft_safe_aux(aux, fallback=original_aux)
                 current_aux = self.tar_model(aux, aux)  # (B, T)
                 current_aux = self.declip(current_aux)
-                info['init_aux_after_tar.wav'] = current_aux.clone().detach().cpu()
+                if self.collect_debug_info:
+                    info['init_aux_after_tar.wav'] = current_aux.detach().cpu()
         else:
             current_aux = aux  # (B, T)
         
@@ -676,14 +716,33 @@ class SequentialTar_Model(nn.Module):
             raise RuntimeError("Failed to compute the initial enrollment speaker embedding")
         if init_emo_emb is None:
             raise RuntimeError("Failed to compute the initial enrollment emotion embedding")
-        self.aux_buffer_list['init_aux']['wav'] = current_aux.clone().detach().cpu()
-        self.aux_buffer_list['init_aux']['spk_emb'] = init_spk_emb.clone().detach().cpu() if isinstance(init_spk_emb, torch.Tensor) else None
-        self.aux_buffer_list['init_aux']['emo_emb'] = init_emo_emb.clone().detach().cpu() if isinstance(init_emo_emb, torch.Tensor) else None
+        # 记忆库只在当前序列内使用，因此保留在 GPU；避免每一步都进行
+        # GPU -> CPU -> GPU 的往返拷贝，不改变 buffer 的选择和更新规则。
+        self.aux_buffer_list['init_aux']['wav'] = current_aux.detach()
+        self.aux_buffer_list['init_aux']['spk_emb'] = init_spk_emb.detach()
+        self.aux_buffer_list['init_aux']['emo_emb'] = init_emo_emb.detach()
         self.aux_buffer_list['init_aux']['emotion'] = init_emo_label
-        
+
         self.aux_buffer_list['est_aux']['init'] = self.aux_buffer_list['init_aux']
-        info['init_aux.wav'] = current_aux.clone().detach().cpu()
-        info['init_aux_emotion.txt'] = init_emo_label
+        if self.collect_debug_info:
+            info['init_aux.wav'] = current_aux.detach().cpu()
+            info['init_aux_emotion.txt'] = init_emo_label
+
+        # 整组 mixture 在进入循环前已经确定，可提前批量计算冻结 embedding。
+        # 循环中仍按原顺序取用，不改变 auxiliary 选择和分类器决策。
+        mix_spk_embeddings = None
+        mix_emo_embeddings = None
+        mix_emo_labels = None
+        if not is_list_input:
+            mix_batch = input[0]
+            mix_spk_embeddings = self._compute_speaker_embeddings(
+                mix_batch, sample_rate=self.input_sample_rate
+            )
+            mix_emo_embeddings, mix_emo_labels = self._compute_emotion_embeddings(
+                mix_batch, sample_rate=self.input_sample_rate
+            )
+            if mix_spk_embeddings is None or mix_emo_embeddings is None:
+                raise RuntimeError("Failed to precompute mixture embeddings")
 
         for n in range(N):
             # mix: (B, T) 
@@ -695,8 +754,13 @@ class SequentialTar_Model(nn.Module):
                 current_mix = input[:, n, :]  
             
             
-            mix_spk_emb = self._compute_speaker_embedding(current_mix, sample_rate=self.input_sample_rate)
-            mix_emo_emb, mix_emo_label = self._compute_emotion_embedding(current_mix, sample_rate=self.input_sample_rate, tag=f"mix_{n}")
+            if is_list_input:
+                mix_spk_emb = self._compute_speaker_embedding(current_mix, sample_rate=self.input_sample_rate)
+                mix_emo_emb, mix_emo_label = self._compute_emotion_embedding(current_mix, sample_rate=self.input_sample_rate, tag=f"mix_{n}")
+            else:
+                mix_spk_emb = mix_spk_embeddings[n]
+                mix_emo_emb = mix_emo_embeddings[n]
+                mix_emo_label = mix_emo_labels[n]
             if mix_spk_emb is None or mix_emo_emb is None:
                 raise RuntimeError(f"Failed to compute mixture embeddings at sequence step {n}")
 
@@ -708,10 +772,11 @@ class SequentialTar_Model(nn.Module):
                 'emo_sim_vec': emo_sim_vec,
                 'spk_sim_vec': spk_sim_vec,
             })
-            info.setdefault(f'N{n}', {})
-            info[f'N{n}']['selected_aux_keys.txt'] = selected_keys
-            info[f'N{n}']['mix_emo_sim_vec.txt'] = emo_sim_vec
-            info[f'N{n}']['mix_spk_sim_vec.txt'] = spk_sim_vec
+            if self.collect_debug_info:
+                info.setdefault(f'N{n}', {})
+                info[f'N{n}']['selected_aux_keys.txt'] = selected_keys
+                info[f'N{n}']['mix_emo_sim_vec.txt'] = emo_sim_vec
+                info[f'N{n}']['mix_spk_sim_vec.txt'] = spk_sim_vec
 
             current_aux_for_mix = self.aux_builder({
                 'aux_list': self.aux_buffer_list,
@@ -720,6 +785,9 @@ class SequentialTar_Model(nn.Module):
                 'device': current_mix.device,
             })
 
+            current_aux_for_mix = self._ensure_stft_safe_aux(
+                current_aux_for_mix, fallback=current_aux
+            )
             est = self.tar_model(current_mix, current_aux_for_mix)  # (B, T)
             aux_list.append(current_aux_for_mix)
             est = self.declip(est)
@@ -729,19 +797,21 @@ class SequentialTar_Model(nn.Module):
   
             est = self._remove_silence(est, sr=self.input_sample_rate)
             
-            info[f'N{n}'] = info.get(f'N{n}', {})
-            info[f'N{n}']['aux.wav'] = current_aux_for_mix.clone().detach().cpu()
-            info[f'N{n}']['init_aux.wav'] = current_aux.clone().detach().cpu()
-            info[f'N{n}']['mix.wav'] = current_mix.clone().detach().cpu()
-            info[f'N{n}']['est.wav'] = est.clone().detach().cpu()
+            if self.collect_debug_info:
+                info[f'N{n}'] = info.get(f'N{n}', {})
+                info[f'N{n}']['aux.wav'] = current_aux_for_mix.detach().cpu()
+                info[f'N{n}']['init_aux.wav'] = current_aux.detach().cpu()
+                info[f'N{n}']['mix.wav'] = current_mix.detach().cpu()
+                info[f'N{n}']['est.wav'] = est.detach().cpu()
             
             est_key = f"est_{n:04d}"
             est_spk_emb = self._compute_speaker_embedding(est, sample_rate=self.input_sample_rate)
             est_emo_emb, est_emo_label = self._compute_emotion_embedding(est, sample_rate=self.input_sample_rate, tag=est_key)
             if est_spk_emb is None or est_emo_emb is None:
                 raise RuntimeError(f"Failed to compute estimate embeddings at sequence step {n}")
-            info[f'N{n}']['mix.emotion'] = mix_emo_label
-            info[f'N{n}']['est.emotion'] = est_emo_label
+            if self.collect_debug_info:
+                info[f'N{n}']['mix.emotion'] = mix_emo_label
+                info[f'N{n}']['est.emotion'] = est_emo_label
 
             spk_sim_init_est = self._cosine_sim(est_spk_emb, init_spk_emb)
             emo_sim_init_est = self._cosine_sim(est_emo_emb, init_emo_emb) 
@@ -776,12 +846,13 @@ class SequentialTar_Model(nn.Module):
             should_update = bool((decision.float().mean() >= 0.5).item())
             cls_loss = None
           
-            info[f'N{n}']['pred_positive.txt'] = should_update
-            info[f'N{n}']['spk_sim_init_est.txt'] = float(spk_sim_init_est.mean().item()) if spk_sim_init_est is not None else None
-            info[f'N{n}']['emo_sim_init_est.txt'] = float(emo_sim_init_est.mean().item()) if emo_sim_init_est is not None else None
-            if cls_loss is not None:
-                info[f'N{n}']['cls_loss.txt'] = float(cls_loss.item())
-            info[f'N{n}']['should_update.txt'] = should_update
+            if self.collect_debug_info:
+                info[f'N{n}']['pred_positive.txt'] = should_update
+                info[f'N{n}']['spk_sim_init_est.txt'] = float(spk_sim_init_est.mean().item()) if spk_sim_init_est is not None else None
+                info[f'N{n}']['emo_sim_init_est.txt'] = float(emo_sim_init_est.mean().item()) if emo_sim_init_est is not None else None
+                if cls_loss is not None:
+                    info[f'N{n}']['cls_loss.txt'] = float(cls_loss.item())
+                info[f'N{n}']['should_update.txt'] = should_update
 
             accepted_to_buffer = False
             if should_update and self.update_aux:
@@ -805,20 +876,22 @@ class SequentialTar_Model(nn.Module):
                 candidate_score = replacer_output.get('candidate_score')
                 new_score = replacer_output.get('new_score')
                 
-                if candidate_key is not None:
-                    info[f'N{n}']['buffer_candidate.txt'] = candidate_key
-                if candidate_score is not None:
-                    info[f'N{n}']['buffer_candidate_score.txt'] = float(candidate_score)
-                if new_score is not None:
-                    info[f'N{n}']['new_score.txt'] = float(new_score)
-                info[f'N{n}']['buffer_action.txt'] = buffer_action
+                if self.collect_debug_info:
+                    if candidate_key is not None:
+                        info[f'N{n}']['buffer_candidate.txt'] = candidate_key
+                    if candidate_score is not None:
+                        info[f'N{n}']['buffer_candidate_score.txt'] = float(candidate_score)
+                    if new_score is not None:
+                        info[f'N{n}']['new_score.txt'] = float(new_score)
+                    info[f'N{n}']['buffer_action.txt'] = buffer_action
                 
                 if not accepted_to_buffer:
                     should_update = False
 
             
                 
-        info['aux_buffer_list'] = self.aux_buffer_list
+        if self.collect_debug_info:
+            info['aux_buffer_list'] = self.aux_buffer_list
         
       
 
@@ -835,7 +908,9 @@ class SequentialTar_Model(nn.Module):
         }
         
         if label is not None:
-            sisdrloss = batchMean_sisnrLoss(est_list, label)
+            # 混合精度下 SI-SNR 的均值、投影和对数运算容易失稳，只将 loss
+            # 计算提升到 FP32；模型主体前向仍保持配置指定的 FP16/BF16。
+            sisdrloss = batchMean_sisnrLoss(est_list.float(), label.float())
             if len(cls_losses) > 0:
                 ce_loss = torch.stack(cls_losses).mean()
                 total_loss = sisdrloss + ce_loss

@@ -51,6 +51,11 @@ class STFT(nn.Module):
         num_dims = y.dim()
         assert num_dims == 2 or num_dims == 3, "Only support 2D or 3D Input"
 
+        # FFT and complex tensors do not support FP16/BF16 consistently.
+        # Keep the spectral boundary in FP32; surrounding layers still use autocast.
+        if y.dtype in (torch.float16, torch.bfloat16):
+            y = y.float()
+
         batch_size = y.shape[0]
         num_samples = y.shape[-1]
 
@@ -92,6 +97,10 @@ class iSTFT(nn.Module):
         # the feature is (real, imag) or [real, imag]
             assert isinstance(features, tuple) or isinstance(features, list)
             real, imag = features
+            if real.dtype in (torch.float16, torch.bfloat16):
+                real = real.float()
+            if imag.dtype in (torch.float16, torch.bfloat16):
+                imag = imag.float()
             features = torch.complex(real, imag)
         elif input_type == "complex":
             assert torch.is_complex(features), "The input feature is not complex."
@@ -99,6 +108,10 @@ class iSTFT(nn.Module):
             # the feature is (mag, phase) or [mag, phase]
             assert isinstance(features, tuple) or isinstance(features, list)
             mag, phase = features
+            if mag.dtype in (torch.float16, torch.bfloat16):
+                mag = mag.float()
+            if phase.dtype in (torch.float16, torch.bfloat16):
+                phase = phase.float()
             features = torch.complex(mag * torch.cos(phase), mag * torch.sin(phase))
         else:
             raise NotImplementedError(

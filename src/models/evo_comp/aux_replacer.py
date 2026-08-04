@@ -229,10 +229,12 @@ class DefaultReplacer(nn.Module):
             buffer_action = 'add'
 
         if accepted_to_buffer:
+            # The bank is reset for every sequence. Keep frozen tensors on the
+            # active device so the next step does not copy CPU -> GPU again.
             aux_buffer_list['est_aux'][est_key] = {
-                'wav': est_wav.clone().detach().cpu() if isinstance(est_wav, torch.Tensor) else est_wav,
-                'spk_emb': est_spk_emb.clone().detach().cpu() if isinstance(est_spk_emb, torch.Tensor) else est_spk_emb,
-                'emo_emb': est_emo_emb.clone().detach().cpu() if isinstance(est_emo_emb, torch.Tensor) else est_emo_emb,
+                'wav': est_wav.detach().to(device) if isinstance(est_wav, torch.Tensor) else est_wav,
+                'spk_emb': est_spk_emb.detach().to(device) if isinstance(est_spk_emb, torch.Tensor) else est_spk_emb,
+                'emo_emb': est_emo_emb.detach().to(device) if isinstance(est_emo_emb, torch.Tensor) else est_emo_emb,
                 'emotion': est_emotion,
             }
             for other_key, sim_val in new_spk_sim_dict.items():

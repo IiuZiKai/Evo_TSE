@@ -13,13 +13,10 @@ import inspect
 import math
 
 from hyperpyyaml import load_hyperpyyaml
-from torch.utils.data.distributed import DistributedSampler
 from torch.utils.data import DataLoader
 from torch.optim.lr_scheduler import ReduceLROnPlateau,LinearLR, SequentialLR,LambdaLR, ConstantLR
-import torch.distributed as dist
-
-
-from torch.nn.parallel import DistributedDataParallel
+from accelerate import Accelerator
+from accelerate.utils import DistributedDataParallelKwargs
 from dataset.data import tr_dataset, te_dataset
 from dataset.data_group import tr_dataset_group, te_dataset_group
 from dataset.emilia import EmiliaTSEDataset, EmiliaTSEGroupDataset
@@ -62,12 +59,22 @@ def _load_training_checkpoint(path):
 
 
 def main(config, args):
-    dist.init_process_group(backend="nccl")
-    local_rank = int(os.environ["LOCAL_RANK"])
-    rank = dist.get_rank()
-    torch.cuda.set_device(local_rank)
-    device = torch.device("cuda", local_rank)
-    
+    mixed_precision = str(config.get('mixed_precision', 'no')).strip().lower()
+    mixed_precision = {'none': 'no', 'fp32': 'no', 'float32': 'no'}.get(
+        mixed_precision, mixed_precision
+    )
+    if mixed_precision not in {'no', 'fp16', 'bf16'}:
+        raise ValueError(
+            f'mixed_precision must be no, fp16, or bf16; got {mixed_precision!r}'
+        )
+    accelerator = Accelerator(
+        mixed_precision=mixed_precision,
+        gradient_accumulation_steps=max(1, int(config['accumulation_steps'])),
+        kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)],
+    )
+    rank = accelerator.process_index
+    device = accelerator.device
+
     log_dir = os.path.join('logs', config['name'])
     if rank == 0:
         os.makedirs(log_dir, exist_ok=True)
@@ -208,32 +215,23 @@ def main(config, args):
             raise ValueError('prefetch_factor must be at least 1')
         loader_options['prefetch_factor'] = prefetch_factor
 
-    train_sampler = DistributedSampler(trainset)
     trainloader = DataLoader(
-            dataset=trainset, 
-            batch_size=config['batch_size'],
-            # shuffle=True,
-            sampler=train_sampler,
-            **loader_options,
-            # sampler=None,
+        dataset=trainset,
+        batch_size=config['batch_size'],
+        shuffle=True,
+        **loader_options,
     )
-    
-    val_sampler = DistributedSampler(validset, shuffle=False)
     validloader = DataLoader(
-            dataset=validset, 
-            batch_size=config['valid_batch_size'],
-            shuffle=False,
-            sampler=val_sampler,
-            **loader_options,
-            # sampler=None,
+        dataset=validset,
+        batch_size=config['valid_batch_size'],
+        shuffle=False,
+        **loader_options,
     )
-    
+
     data = {'tr_loader': trainloader, 'cv_loader': validloader}
 
     model = config['modules']['masknet']
-    
-    model.cuda()
-    
+
     logger.info(model)
     logger.info('-' * 50)
 
@@ -294,9 +292,6 @@ def main(config, args):
         model.load_state_dict(new_state_dict)
     else:
         start_epoch = 0
-    model = DistributedDataParallel(model, device_ids=[local_rank], output_device=local_rank, find_unused_parameters=True)
-    
-    
     if config['sch_type'] == "ReduceLR":
         lr_scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=3)
     elif config['sch_type'] == 'LinearLR':
@@ -322,8 +317,9 @@ def main(config, args):
 
         configured_warmup_steps = config['sch_conf']['warm_up_step']
         configured_total_steps = config['sch_conf']['total_steps']
+        batches_per_process = math.ceil(len(trainloader) / accelerator.num_processes)
         updates_per_epoch = math.ceil(
-            len(trainloader) / max(int(config['accumulation_steps']), 1)
+            batches_per_process / max(int(config['accumulation_steps']), 1)
         )
         if isinstance(configured_total_steps, str) and configured_total_steps.lower() == 'auto':
             total_steps = updates_per_epoch * int(config['epochs'])
@@ -432,6 +428,15 @@ def main(config, args):
             except Exception as exc:
                 logger.warning('Could not restore CUDA RNG state: %s', exc)
 
+    model, optimizer, trainloader, validloader = accelerator.prepare(
+        model, optimizer, trainloader, validloader
+    )
+    data = {'tr_loader': trainloader, 'cv_loader': validloader}
+    logger.info(
+        'Accelerate initialized | device=%s | processes=%d | mixed_precision=%s',
+        accelerator.device, accelerator.num_processes, accelerator.mixed_precision,
+    )
+
     if args.trainer == 'evo':
         from trainer.trainer_evo import Trainer
     elif args.trainer == 'normal':
@@ -449,6 +454,7 @@ def main(config, args):
                       start_epoch = start_epoch,
                       rank = rank,
                       resume_state = resume_state,
+                      accelerator = accelerator,
     )
     resume_state.clear()
     trainer.train()

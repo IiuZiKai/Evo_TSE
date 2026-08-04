@@ -16,6 +16,7 @@ sch_conf:
 max_norm: 5
 print_freq: 100
 accumulation_steps: 8
+mixed_precision: bf16
 epochs: 200
 batch_size: 1
 num_workers: 4
@@ -78,6 +79,7 @@ MaskNet: !new:models.model_USEF_TF_Chain.SequentialTar_Model
     emb_hs: 1
     num_layers: 6
     input_sample_rate: 8000
+    collect_debug_info: False
 
     tar_model_cls: models.model_USEF_TFGridNet.Tar_Model
     tar_model_cfg:
@@ -97,6 +99,7 @@ MaskNet: !new:models.model_USEF_TF_Chain.SequentialTar_Model
     aux_builder_cfg:
         clip_ratio: 0.5
         segment_len: 500
+        min_segment_len: 65
 
     aux_selector_cls: models.evo_comp.aux_selector.TopKSelector
     aux_selector_cfg:

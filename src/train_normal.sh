@@ -7,12 +7,14 @@ port=$3
 IFS=',' read -r -a devices <<< "$cuda"
 nproc=${#devices[@]}
 
-CUDA_VISIBLE_DEVICES="$cuda" \
-torchrun \
-    --nnodes=1 \
-    --nproc_per_node="$nproc" \
-    --master_addr=localhost \
-    --master_port="$port" \
-    ./train.py \
-    --config "$config" \
-    --trainer normal
+launch_args=(
+    --num_machines=1
+    --num_processes="$nproc"
+    --gpu_ids="$cuda"
+    --main_process_port="$port"
+)
+if (( nproc > 1 )); then
+    launch_args+=(--multi_gpu)
+fi
+
+accelerate launch "${launch_args[@]}" ./train.py --config "$config" --trainer normal

@@ -2,9 +2,7 @@
 
 
 
-## 2. Source Code Usage
-
-### 2.1 Environment Setup
+## 环境配置
 
 Install required dependencies:
 
@@ -28,75 +26,32 @@ pip install .
   wget https://hf-mirror.com/Wespeaker/wespeaker-ecapa-tdnn512-LM/resolve/main/config.yaml
   ```
 
-### 2.2 Data Preparation（原仓库，不使用）
 
-Prepare your dataset with the following structure:
-- `mix.scp`: Mixed audio paths
-- `ref.scp`: Reference (clean target) audio paths
-- `aux.scp`: Enrollment audio paths
-- `spk_group.json`: Speaker group information 
+## 全量六语言 tar 版 Emilia
 
-### 2.3 Training Scripts
-
-#### 2.3.1 train_normal.sh - Standard TSE Training
-
-This script trains a standard TSE model without the evolving enrollment mechanism:
-
-```bash
-bash train_normal.sh <config_path> <cuda_devices> <port>
-```
-
-
-#### 2.3.2 train_evo.sh - EvoTSE Training
-
-This script trains the proposed EvoTSE model with evolving enrollment:
-
-```bash
-bash train_evo.sh <config_path> <cuda_devices> <port>
-```
-
-
-### 2.4 Inference Scripts（原仓库，不使用）
-
-#### 2.4.1 inference.sh - Standard Inference
-
-This script performs inference for both standard TSE and EvoTSE models:
-
-```bash
-bash inference.sh <dataset> <exp_name> <ckpt_name> <spk_sim_throld> <cuda_id> <id> <dump_dir>
-```
-
-Parameters:
-- **dataset**: Dataset name (e.g., `wsj`, `esd`, `esd_Angry`, `esd_Happy`, `esd_Neutral`, `esd_Sad`, `esd_Surprise`)
-- **exp_name**: Experiment name (checkpoint directory)
-- **ckpt_name**: Checkpoint name
-- **spk_sim_throld**: Speaker similarity threshold for EvoTSE buffer update
-- **cuda_id**: CUDA device ID
-- **id**: Dataset-specific ID
-- **dump_dir**: Output directory for extracted audio
-
-#### 2.4.2 inference_emotion.sh - Emotion Analysis Inference
-
-This script evaluates the impact of different enrollment emotions on extraction performance. It runs inference across different emotional conditions (Angry, Happy, Neutral, Sad, Surprise) to analyze how initial enrollment emotion affects TSE performance:
-
-```bash
-bash inference_emotion.sh <exp_name> <ckpt_name> <spk_sim_throld> <cuda_id> <dump_dir>
-```
-
-This script iterates through multiple emotional conditions and computes metrics for each, enabling analysis of how enrollment emotion affects extraction quality.
-
-
-For more details on the model architecture and training procedure, please refer to the paper in the `docs/` directory and the code in the `src/` directory.
-
-## 3. 全量六语言 tar 版 Emilia（当前推荐）
-
-### 3.1 数据已经生成完成
-
+### 数据生成
 新版数据根目录：
 
 ```text
 /root/sj-tmp/data/Emilia_complete_spk2_repacked_temp
 ```
+
+数据生成脚本
+
+```bash
+cd /root/sj-tmp/rixi.xu/Evo_TSE
+PYTHONPATH=src /root/sj-tmp/rixi.xu/evo-tse/bin/python \
+  src/data_process/prepare_emilia_tar.py \
+  --metadata /root/sj-tmp/data/Emilia_complete_spk2_repacked_temp/metadata/dataset_metadata.jsonl \
+  --output src/data/emilia/all \
+  --seed 3407 \
+  --min-utterances 2 \
+  --valid-speakers 1000 \
+  --test-speakers 1000 \
+  --stage2-n 8
+```
+
+
 
 Evo-TSE 使用的 speaker-disjoint 划分已经生成到：
 
@@ -112,7 +67,7 @@ src/data/emilia/all/
 └── summary.json
 ```
 
-本次不是抽样检查，而是完整扫描 `metadata/dataset_metadata.jsonl` 两遍后生成的正式结果：
+完整扫描 `metadata/dataset_metadata.jsonl` 两遍后生成的正式结果：
 
 | split | 语音数 | 说话人数 |
 | --- | ---: | ---: |
@@ -122,38 +77,40 @@ src/data/emilia/all/
 
 总计 10,533,832 条语音、549,064 个说话人，覆盖 DE、EN、FR、JA、KO、ZH 六种语言。同一说话人的全部语音只属于一个 split，不存在 train/valid/test 说话人泄漏。新版 Dataset 直接使用 `audio_tar + audio_offset + audio_length` 随机读取并解码，不需要展开 tar。
 
-如无意改变随机种子或划分策略，不需要再次运行数据生成脚本。需要重建时使用：
 
-```bash
-cd /root/sj-tmp/rixi.xu/Evo_TSE
-PYTHONPATH=src /root/sj-tmp/rixi.xu/evo-tse/bin/python \
-  src/data_process/prepare_emilia_tar.py \
-  --metadata /root/sj-tmp/data/Emilia_complete_spk2_repacked_temp/metadata/dataset_metadata.jsonl \
-  --output src/data/emilia/all \
-  --seed 3407 \
-  --min-utterances 2 \
-  --valid-speakers 1000 \
-  --test-speakers 1000 \
-  --stage2-n 8
-```
+### 两阶段训练
 
-### 3.2 必须按两阶段训练
-
-这套工程不是在“一阶段”和“两阶段”中任选一个。要训练最终的 EvoTSE，顺序是：
+要训练最终的 EvoTSE，顺序是：
 
 1. **Stage-I：USEF-TFGridNet 基础目标说话人提取模型**。从头训练普通 TSE backbone。
 2. **Stage-II：EvoTSE**。加载 Stage-I 的最佳 `Tar_Model` checkpoint，再训练动态 enrollment、memory bank 等 EvoTSE 部分。
 
 只需要普通 TSE baseline 时可以停在 Stage-I；要得到 EvoTSE 必须继续 Stage-II。
 
-### 3.3 使用 Conda 环境和 GPU 4
+### 使用 Conda 环境和 GPU 4
 
-进入源码目录并激活指定环境：
+首次使用 Accelerate 时，在这个 conda 环境中运行一次交互配置：
 
 ```bash
-source /root/sj-tmp/rixi.xu/evo-tse/bin/activate
-cd /root/sj-tmp/rixi.xu/Evo_TSE/src
+accelerate config
 ```
+
+当前只使用单张 GPU 时**选择本机运行、单进程**即可。
+
+- 训练脚本会通过命令行
+`--gpu_ids` 覆盖 Accelerate 配置中的 GPU 默认值，因此下面命令传入 `4` 时
+一定使用物理 GPU 4。
+
+- 训练精度由实验 YAML 中的 `mixed_precision` 控制，而不是由机器配置决定：
+
+  ```yaml
+  mixed_precision: bf16  # 可选：no、fp16、bf16
+  ```
+
+  Emilia 的 Stage-I 和 Stage-II 配置当前默认使用 `bf16`。RTX 4090 推荐 BF16；
+  若改为 `fp16`，Accelerate 会自动管理 GradScaler；设为 `no` 则恢复 FP32。
+  已有 FP32 checkpoint 可以直接在 BF16/FP16 模式下恢复，保存的主模型权重仍兼容
+  原来的 `.pth.tar` 格式。
 
 先运行 Stage-I：
 
@@ -164,7 +121,7 @@ bash train_normal.sh \
   12345
 ```
 
-这里的 `4` 是物理 GPU 编号。脚本会设置 `CUDA_VISIBLE_DEVICES=4`，因此训练进程内部看到的是逻辑设备 `cuda:0`，这是正常现象。
+这里的 `4` 是物理 GPU 编号。脚本使用 `accelerate launch --gpu_ids=4`，因此训练进程内部看到的是逻辑设备 `cuda:0`，这是正常现象。
 
 Stage-I 的 checkpoint 写入：
 
@@ -195,24 +152,26 @@ chkpt/EvoTSE/emilia-all/
 
 两个配置均使用 `continue_from: auto`。训练中断后，重新执行完全相同的命令会自动选择对应实验目录中最新且可读取的 `epochN.pth.tar` 恢复。不要同时运行两个阶段；Stage-II 必须等 Stage-I 最佳 checkpoint 已经存在。
 
-全量 `train.jsonl` 有约 1,049 万行。程序启动时会先在 CPU 内存中解析 manifest 和建立 speaker 分组，所以在开始占用 GPU 前可能等待数分钟。当前机器内存足够，这不代表程序卡死。
 
-### 3.4 TensorBoard 与日志
+Stage-II 的优化
+- embedding 热路径已做等价优化：emotion2vec 直接读取内存波形，
+不再为每次调用写入临时 WAV
+- WeSpeaker ECAPA 在当前训练 GPU 上运行；memory bank 保留在 GPU
+- 同一 sequence 的 mixture embeddings 会提前计算
+- 使用 `collect_debug_info: False`，避免每个 step 将
+debug 波形同步拷回 CPU。
+- 把不足 65 个采样点的辅助音频尾段并入前一段，并在 Tar 模型
+调用前再次检查长度。若仍不满足 `n_fft=128` 的反射填充要求，会在屏幕打印
+`[Stage-II][WARNING]` 并退回有效的 enrollment，避免训练后期间歇性退出。
 
-训练日志分别位于：
+这些修改不改变模型结构、SI-SNR loss、
+sequence 顺序或 buffer 决策逻辑，旧 checkpoint 可直接恢复。
 
-```text
-logs/USEF-TFGridNet/emilia-all/
-logs/EvoTSE/emilia-all/
-```
 
-TensorBoard：
 
-```bash
-tensorboard --logdir runs --bind_all --port 6006
-```
 
-### 3.5 在 GPU 4 上评估
+
+## 模型推理与评估
 
 Stage-I test：
 
@@ -238,139 +197,188 @@ CUDA_VISIBLE_DEVICES=4 python evaluate_emilia.py \
 
 注意：设置 `CUDA_VISIBLE_DEVICES=4` 后必须使用 `--device cuda:0`，不能写 `cuda:4`。
 
+### 导出 Stage-I 测试音频
+
+Stage-I 使用 `test_stage1_recipes.jsonl`。当前配置中 mixture/target/estimate
+均为 4 秒，enrollment 为 3 秒：
+
+```bash
+cd /root/sj-tmp/rixi.xu/Evo_TSE/src
+CUDA_VISIBLE_DEVICES=4 python inference_emilia_stage1.py \
+  --config config/USEF-TFGridNet/USEF-TFGridNet-emilia-all.yaml \
+  --checkpoint chkpt/USEF-TFGridNet/emilia-all/temp_best.pth.tar \
+  --output-dir outputs/emilia-all-stage1-test \
+  --device cuda:0
+```
+
+每个样本目录包含 `enrollment.wav`、`mixture.wav`、`target.wav`、
+`estimate_raw.wav`、`estimate.wav` 和 `metadata.json`。由于模型使用尺度不变的
+SI-SNR loss，原始输出的绝对增益可能明显偏大或偏小；`estimate.wav` 默认使用
+mixture 做最小二乘增益对齐，不读取 clean target，校正系数写入
+`metadata.json`。`estimate_raw.wav` 保留模型未经增益处理的原始输出，便于检查。
+该处理不改变 SI-SNR、SI-SNRi 或 NSR。使用 `--max-samples 1` 可以只导出一条
+试听样本；省略或设为 `0` 会处理完整 Stage-I test recipe。
+
+### 导出 Stage-II 测试音频
+
+`inference_emilia.py` 按 `test_stage2_recipes.jsonl` 的固定顺序重建测试混合音频，
+并逐个 sequence、逐个 step 保存 enrollment、mixture、target 和 estimate。默认
+读取 YAML 中的 `mixed_precision`（当前是 `bf16`）。
+
+Stage-II 训练完成后，应使用完整的 Stage-II checkpoint：
+
+```bash
+cd /root/sj-tmp/rixi.xu/Evo_TSE/src
+CUDA_VISIBLE_DEVICES=4 python inference_emilia.py \
+  --config config/EvoTSE/EvoTSE-emilia-all.yaml \
+  --checkpoint chkpt/EvoTSE/emilia-all/temp_best.pth.tar \
+  --output-dir exp/inference/emilia-all-stage2-test \
+  --device cuda:0
+```
+
+只想先检查 recipe、tar 解码和音频导出流程，而 Stage-II checkpoint 尚未产生时，
+可以加载 Stage-I backbone。配置中的 `load_tar_model_from` 已指向当前 Stage-I
+最佳权重，所以无需另传权重参数：
+
+```bash
+CUDA_VISIBLE_DEVICES=4 python inference_emilia.py \
+  --config config/EvoTSE/EvoTSE-emilia-all.yaml \
+  --output-dir exp/inference/emilia-all-stage2-smoke \
+  --device cuda:0 \
+  --max-samples 1
+```
+
+这种模式会在终端打印 warning，并在结果中记录
+`"checkpoint_mode": "stage1_backbone"`。它适合验证推理链路和试听，但不能当作
+训练完成的 Stage-II 实验结果。正式结果必须传入 `--checkpoint`。
+
+`--max-samples` 限制处理的 sequence 数；每个 Stage-II sequence 当前包含
+`N=8` 个 step。省略该参数或设为 `0` 会跑完整 test recipe。输出结构如下：
+
+```text
+exp/inference/emilia-all-stage2-test/
+├── summary.json
+├── results.jsonl
+└── stage2_00000000/
+    ├── enrollment.wav
+    ├── metadata.json
+    ├── step_00/
+    │   ├── mixture.wav
+    │   ├── target.wav
+    │   └── estimate.wav
+    └── ...
+```
+
+- `mixture.wav`：输入模型的双人混合音频。
+- `target.wav`：与 mixture 幅度严格对齐的干净目标说话人音频，即“原音频”。
+- `estimate.wav`：模型提取出的目标说话人音频。
+- `enrollment.wav`：该 sequence 的初始注册音频。
+- `metadata.json`：每个 step 的音频 ID、混合 SNR、SI-SNR、SI-SNRi，以及
+  SI-SNRi 是否小于 0。
+- `summary.json`：整个导出任务的平均 SI-SNR、平均 SI-SNRi 和 NSR。其中
+  `NSR = SI-SNRi < 0 的 segment 数 / 总 segment 数 × 100%`。
+
+WAV 使用 8 kHz、32-bit float 保存，不会因写成 PCM16 再引入量化误差。
+如需显式覆盖推理精度，可追加 `--mixed-precision no|fp16|bf16`。
+
 ---
 
-## 4. 旧版 Emilia-ZH 流程（保留参考）
 
-Emilia clean utterances are mixed online for training. Validation and test use fixed
-recipes, so no mixed-audio corpus needs to be stored.
+### 使用现有 checkpoint 评测 DatasetA（SenseVoice + jiwer）
 
-```bash
-cd src
-python data_process/prepare_emilia.py \
-  --root /inspire/dataset/emilia/fc71e07 \
-  --language ZH \
-  --output data/emilia/zh \
-  --min-dnsmos 3.0 \
-  --min-duration 4.0 \
-  --max-duration 30.0 \
-  --min-utterances 9 \
-  --seed 3407 \
-  --stage2-N 8 \
-  --path-workers 16 \
-  --path-batch-size 4096
-```
-
-Path existence checks run in ordered batches: filesystem calls are parallel, while
-records and rejection counters are consumed in the original JSONL order. This does
-not change manifests or recipes produced from the same input and seed.
+DatasetA 每行包含一段唤醒音频和一段命令音频。评测脚本把唤醒音频作为
+enrollment，把完整命令音频作为 mixture；Stage-II 对每行独立使用 `N=1`，不会
+根据重复的 `id` 串联不同样本。
 
 
 
-Speakers, rather than utterances, are split across train/valid/test. Each evaluation
-split receives approximately 2.5% of eligible speakers, with adaptive bounds that
-preserve at least 80% for training.
 
-Train Stage-I from scratch, then initialize Stage-II from its best checkpoint:
+脚本分为三个子命令：`extract` 只运行 TSE，`score` 只执行 NULL 判定、
+SenseVoice 和 CER，`all` 顺序执行两者。`all` 会先释放 TSE 显存再加载
+SenseVoice。以下命令均使用物理 GPU 4；设置 `CUDA_VISIBLE_DEVICES=4` 后，程序内
+设备仍写 `cuda:0`。
+
+Stage-I 小样本检查：
 
 ```bash
-bash train_normal.sh config/USEF-TFGridNet/USEF-TFGridNet-emilia-zh.yaml 0,1,2,3 12345
-bash train_evo.sh config/EvoTSE/EvoTSE-emilia-zh.yaml 0,1,2,3 12346
-```
+cd /root/sj-tmp/rixi.xu/Evo_TSE/src
+export CUDA_VISIBLE_DEVICES=4
 
-The Emilia configs use `continue_from: auto`. A repeated launch resumes from the
-highest readable `epochN.pth.tar` in the experiment checkpoint directory and falls
-back if the newest file is incomplete. Checkpoints are written atomically. Set
-`continue_from: ''` to intentionally start a new run. Checkpoints include the model,
-optimizer, scheduler, best validation loss, training steps, and Python/NumPy/PyTorch/CUDA
-random states. Early stopping is enabled after at least 10 completed epochs and
-stops after 8 consecutive validation epochs without a strict loss improvement.
-Its counter is also restored from checkpoints; 200 epochs remains the hard limit.
-
-For Stage-II, `warm_up_step` and `total_steps` are derived from the actual loader,
-GPU count, accumulation setting, and epoch count. Training samples with a broken
-decode or unusably silent crop are retried deterministically according to
-`max_audio_retries`; fixed evaluation recipes fail with the exact audio path.
-
-
-
-TensorBoard scalars are written below `runs/`:
-
-```bash
-tensorboard --logdir runs --bind_all --port 6006
-```
-
-The dashboards include batch/epoch training loss, validation loss, SI-SNR, SI-SNRi,
-learning rate, data wait time, step time, samples/second, and the early-stop counter.
-
-### 3.1 Emilia Evaluation
-
-Use `evaluate_emilia.py` for Emilia validation and test. It reconstructs mixtures
-online from the fixed recipes created by `prepare_emilia.py`; it does not draw new
-random examples or require pre-generated mixture WAV files.
-
-- Stage-I loads one mixture and one enrollment utterance at a time. With the
-  default preparation settings, the test set contains 2000 fixed recipes.
-- Stage-II loads an ordered sequence with shape `(1, N, T)` plus the initial
-  enrollment. The model processes the sequence in order and evolves its enrollment
-  buffer within that sequence. The default test set contains 200 sequences with
-  `N=8`, or 1600 evaluated segments. The printed `samples` count is the number of
-  sequences, not the number of segments.
-
-Evaluate the best Stage-I and Stage-II checkpoints:
-
-```bash
-python evaluate_emilia.py \
-  --config config/USEF-TFGridNet/USEF-TFGridNet-emilia-zh.yaml \
-  --checkpoint chkpt/USEF-TFGridNet/emilia-zh/temp_best.pth.tar \
-  --split test \
+python evaluate_dataset_a.py all \
+  --stage stage1 \
+  --config config/USEF-TFGridNet/USEF-TFGridNet-emilia-all.yaml \
+  --checkpoint chkpt/USEF-TFGridNet/emilia-all/temp_best.pth.tar \
+  --dataset-root /root/sj-tmp/data/test_sets/datasetA \
+  --sensevoice-root /root/sj-tmp/rixi.xu/SenseVoice \
+  --sensevoice-checkpoint /root/sj-tmp/rixi.xu/SenseVoice/ckpt \
+  --output-dir outputs/datasetA/stage1 \
   --device cuda:0 \
-  --num-workers 4
-
-python evaluate_emilia.py \
-  --config config/EvoTSE/EvoTSE-emilia-zh.yaml \
-  --checkpoint chkpt/EvoTSE/emilia-zh/temp_best.pth.tar \
-  --split test \
-  --device cuda:0 \
-  --num-workers 4
+  --overwrite
 ```
 
 
+Stage-II 全量命令：
 
-The evaluator reports:
+```bash
+python evaluate_dataset_a.py all \
+  --stage stage2 \
+  --config config/EvoTSE/EvoTSE-emilia-all.yaml \
+  --checkpoint chkpt/EvoTSE/emilia-all/temp_best.pth.tar \
+  --dataset-root /root/sj-tmp/data/test_sets/datasetA \
+  --sensevoice-root /root/sj-tmp/rixi.xu/SenseVoice \
+  --sensevoice-checkpoint /root/sj-tmp/rixi.xu/SenseVoice/ckpt \
+  --output-dir outputs/datasetA/stage2 \
+  --device cuda:0 \
+  --resume
+```
 
-- **SI-SNR (dB)**: scale-invariant signal-to-noise ratio between the extracted
-  signal and the clean target. Higher is better. The Stage-I optimization loss is
-  `-SI-SNR`, so a loss of `-10` corresponds approximately to `10 dB` SI-SNR.
-- **SI-SNRi (dB)**: extraction improvement over the input mixture,
-  `SI-SNR(estimate, target) - SI-SNR(mixture, target)`. Higher is better and a
-  useful model should normally achieve a value above zero.
+也可以先完成音频提取，之后单独运行 ASR：
 
-Validation uses the fixed validation recipes every epoch. `temp_best.pth.tar` is
-selected using the lowest validation loss; evaluate this checkpoint on the test
-recipes only after model selection. Do not select epochs using test results.
+```bash
+python evaluate_dataset_a.py score \
+  --extraction outputs/datasetA/stage1/extraction.jsonl \
+  --output-dir outputs/datasetA/stage1 \
+  --sensevoice-root /root/sj-tmp/rixi.xu/SenseVoice \
+  --sensevoice-checkpoint /root/sj-tmp/rixi.xu/SenseVoice/ckpt \
+  --device cuda:0 \
+  --resume
+```
 
-The current Emilia evaluator does not compute PESQ, STOI, DNSMOS, or speaker
-verification accuracy. SI-SNRi is the primary extraction metric, while SI-SNR is
-the primary absolute reconstruction metric. For a formal speaker-confusion study,
-speaker similarity or speaker-verification accuracy should be reported separately.
+当前 checkpoint 没有 NULL presence head，因此基线采用 estimate 相对 CMD 的 RMS 和
+ECAPA enrollment 相似度联合拒识，默认阈值为 `-35 dB` 与 `0.50`。这两个值是明确
+标记为 `heuristic_uncalibrated` 的临时基线，可通过以下参数覆盖：
 
-Stage-I and Stage-II currently use different recipe files. Their headline scores
-are useful individually, but the difference between them is not a strictly paired
-measurement of the EvoTSE gain. A controlled comparison should run the Stage-I
-baseline and Stage-II EvoTSE on the same Stage-II mixture sequences.
+```text
+--energy-threshold-db
+--speaker-threshold
+```
 
-### 3.2 Waveform Inference
+输出位于 `outputs/datasetA/<stage>/`：
 
-The legacy `inference.sh`/`inference.py` path is intended for the original
-WSJ/ESD/Libri2Mix-style datasets. It reads a mixture directory and a
-`spk_group.json`, processes each speaker group, and writes extracted WAV files to
-`dump_dir`. It does not calculate evaluation metrics; the legacy
-`data_process/compute_sisdr*.py` scripts evaluate exported files separately.
+```text
+extraction.jsonl       TSE 波形、RTF、能量和 speaker cosine
+predictions.jsonl      NULL 决策、SenseVoice 原始/清理文本、逐条 CER
+summary.json           jiwer corpus/macro CER、RR、FAR、FRR、覆盖率
+rejected.jsonl         被拒识样本
+failures.jsonl         TSE 失败样本
+asr_failures.jsonl     SenseVoice 失败样本
+wav8k/                 模型原始输出
+wav16k/                供 SenseVoice 和 DNSMOS 使用的输出
+```
 
-This legacy shell script contains dataset-specific absolute paths and is not the
-recommended Emilia entry point. Also, `--spk_sim_throld` is currently accepted by
-`inference.py` but is not applied to the model, so changing that command-line value
-does not currently change the decision threshold. Use `evaluate_emilia.py` for the
-fixed Emilia benchmark until a dedicated real-audio Emilia inference wrapper is
-added.
+CER 使用 `jiwer.process_characters` 汇总 substitutions、deletions、insertions 和
+hits。SenseVoice 使用 `language=auto`、`use_itn=False`；评分文本只删除
+`<|...|>` 控制标签，不擅自修改内部空格、标点、数字或大小写。正类若被错误拒识，
+按空 hypothesis 计入全部删除错误；负类只有明确的拒识决定才写 JSON `null`。
+
+
+### Demo检查：把Dataset_A和Emilia各取10个样本放到同一个推理脚本下推理
+```
+CUDA_VISIBLE_DEVICES=4 python -u debug_compare_stage1.py \
+  --config config/USEF-TFGridNet/USEF-TFGridNet-emilia-all.yaml \
+  --checkpoint chkpt/USEF-TFGridNet/emilia-all/temp_best.pth.tar \
+  --dataset-a-root /root/sj-tmp/data/test_sets/datasetA \
+  --output-dir outputs/debug_compare_stage1_10 \
+  --count 10 \
+  --device cuda:0
+```
